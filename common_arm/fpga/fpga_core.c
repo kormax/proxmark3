@@ -8,6 +8,11 @@
 #include "appmain.h"
 
 bool FpgaIs16BitMsbMode(uint16_t fpga_mode) {
+#ifdef PM5
+    if ((fpga_mode & FPGA_MAJOR_MODE_MASK) == FPGA_MAJOR_MODE_HF_MULTISNIFF) {
+        return true;
+    }
+#endif
     if (((fpga_mode & FPGA_MAJOR_MODE_MASK) == FPGA_MAJOR_MODE_HF_READER) &&
             (FpgaGetCurrent() == FPGA_BITSTREAM_HF || FpgaGetCurrent() == FPGA_BITSTREAM_HF_15)) {
         return true;

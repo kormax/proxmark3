@@ -553,7 +553,45 @@ ISO 7816-4 Basic interindustry commands. For command APDU's.
 #define PROTO_XEROX     20
 #define PROTO_FMCOS20   21
 #define PROTO_CALYPSO   22
-#define COUNT_OF_PROTOCOLS 23
+// PM5 multi sniff: each frame ends with its last bits and MULTISNIFF_MOD_ below
+#define PROTO_MULTI     23
+#define COUNT_OF_PROTOCOLS 24
+
+// hf multisniff: every frame in its trace ends with two bytes, the bits of its
+// last byte (0 for all 8, only 14a frames have fewer) and its modulation below.
+// The high nibble is the technology. 848 kbit/s is not sniffed.
+#define MULTISNIFF_MOD_A_106            0x10 // ISO14443-A
+#define MULTISNIFF_MOD_A_212            0x11
+#define MULTISNIFF_MOD_A_424            0x12
+#define MULTISNIFF_MOD_B_106            0x20 // ISO14443-B, SOF and EOF
+#define MULTISNIFF_MOD_B_106_NO_SOF     0x21 // B' (Innovatron) answers
+#define MULTISNIFF_MOD_B_106_NO_EOF     0x22
+#define MULTISNIFF_MOD_B_106_NO_SOF_EOF 0x23 // ASK CTS answers
+#define MULTISNIFF_MOD_B_212            0x24 // the same flags, in the low two bits
+#define MULTISNIFF_MOD_B_424            0x28
+#define MULTISNIFF_MOD_B_NO_SOF         0x01
+#define MULTISNIFF_MOD_B_NO_EOF         0x02
+#define MULTISNIFF_MOD_V_1OF4           0x30 // ISO15693 reader, 1 out of 4
+#define MULTISNIFF_MOD_V_1OF256         0x31 // ISO15693 reader, 1 out of 256
+#define MULTISNIFF_MOD_V_ASK_HIGH       0x32 // ISO15693 tag, one subcarrier, high data rate
+#define MULTISNIFF_MOD_V_ASK_LOW        0x33
+#define MULTISNIFF_MOD_V_FSK_HIGH       0x34 // ISO15693 tag, two subcarriers
+#define MULTISNIFF_MOD_V_FSK_LOW        0x35
+#define MULTISNIFF_MOD_F_212            0x40 // FeliCa
+#define MULTISNIFF_MOD_F_424            0x41
+#define MULTISNIFF_MOD_FIELD            0xF0 // reader field event: 1 byte, 1 on, 0 off
+#define MULTISNIFF_MOD_META             0xFF // first record, MULTISNIFF_MAGIC + version
+
+#define MULTISNIFF_TECH(mod)            ((mod) >> 4)
+#define MULTISNIFF_TECH_A               0x1
+#define MULTISNIFF_TECH_B               0x2
+#define MULTISNIFF_TECH_V               0x3
+#define MULTISNIFF_TECH_F               0x4
+
+#define MULTISNIFF_MAGIC                "MS"
+#define MULTISNIFF_VERSION              2
+// bytes every frame of the trace ends with
+#define MULTISNIFF_TRAILER_LEN          2
 
 // Picopass fuses
 #define FUSE_FPERS   0x80

@@ -115,6 +115,9 @@
 `define FPGA_MAJOR_MODE_HF_SNIFF                    3
 `define FPGA_MAJOR_MODE_HF_ISO18092                 4
 `define FPGA_MAJOR_MODE_HF_GET_TRACE                5
+`ifdef PM5
+`define FPGA_MAJOR_MODE_HF_MULTISNIFF               6
+`endif
 `define FPGA_MAJOR_MODE_OFF                         7
 
 // Options for LF_READER
@@ -159,3 +162,8 @@
 `define FPGA_HF_ISO18092_FLAG_NOMOD                 1 // 0001 disable modulation module
 `define FPGA_HF_ISO18092_FLAG_424K                  2 // 0010 should enable 414k mode (untested). No autodetect
 `define FPGA_HF_ISO18092_FLAG_READER                4 // 0100 enables antenna power, to act as a reader instead of tag
+
+// Options for the HF multi sniff mode
+`define FPGA_HF_MULTISNIFF_RAW_MEAN                 1 // mean of each 8 samples
+`define FPGA_HF_MULTISNIFF_RAW_MINMAX               2 // minimum and maximum of each 16
+`define FPGA_HF_MULTISNIFF_RAW_READER               3 // reader latch, a bit each period

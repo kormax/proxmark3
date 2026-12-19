@@ -77,6 +77,7 @@ static dmabuf8_t s_dma_8 = {
 static uint32_t s_trace_len = 0;
 static bool s_tracing = true;
 static bool s_tracing_blocked = false;
+static bool s_trace_closed = false;     // the next record starts a new trace
 
 static uint32_t s_trace_origin = 0;
 static bool s_trace_origin_valid = false;
@@ -269,11 +270,18 @@ uint32_t BigBuf_max_traceLen(void) {
 
 void clear_trace(void) {
     s_trace_len = 0;
+    s_trace_closed = false;
     trace_restart_timeline();
 }
 
 void set_tracelen(uint32_t value) {
     s_trace_len = value;
+    s_trace_closed = false;
+}
+
+// a finished trace another mode must not append to, such as an `hf multisniff` one
+void close_trace(void) {
+    s_trace_closed = true;
 }
 
 void set_tracing(bool enable) {
@@ -308,6 +316,10 @@ uint32_t BigBuf_get_traceLen(void) {
 bool RAMFUNC LogTrace(const uint8_t *btBytes, uint16_t iLen, uint32_t timestamp_start, uint32_t timestamp_end, const uint8_t *parity, bool reader2tag) {
     if (btBytes == NULL || s_tracing == false) {
         return false;
+    }
+
+    if (s_trace_closed) {
+        clear_trace();
     }
 
     // Ignore too-small or too-large logs

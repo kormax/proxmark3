@@ -111,8 +111,10 @@ static uint8_t topaz_reader_cmd_len(uint8_t code) {
     }
 }
 
+// trailer: the bytes a frame of the trace ends with, MULTISNIFF_TRAILER_LEN in an `hf multisniff` one
 static bool merge_topaz_reader_frames(uint32_t timestamp, uint32_t *duration, uint32_t *tracepos, uint32_t traceLen,
-                                      uint8_t *trace, const uint8_t *frame, uint8_t *topaz_reader_command, uint16_t *data_len) {
+                                      uint8_t *trace, const uint8_t *frame, uint8_t *topaz_reader_command, uint16_t *data_len,
+                                      uint8_t trailer) {
 
     uint32_t last_timestamp = timestamp + *duration;
 
@@ -135,7 +137,11 @@ static bool merge_topaz_reader_frames(uint32_t timestamp, uint32_t *duration, ui
 
         const tracelog_hdr_t *hdr = (tracelog_hdr_t *)(trace + *tracepos);
 
-        if ((hdr->data_len != 1) || (hdr->duration < ISO14A_SHORT_FRAME_DURATION)) {
+        if ((hdr->data_len != 1 + trailer) || (hdr->duration < ISO14A_SHORT_FRAME_DURATION)) {
+            break;
+        }
+
+        if (trailer && (MULTISNIFF_TECH(hdr->frame[hdr->data_len - 1]) != MULTISNIFF_TECH_A)) {
             break;
         }
 
@@ -143,8 +149,8 @@ static bool merge_topaz_reader_frames(uint32_t timestamp, uint32_t *duration, ui
             break;
         }
 
-        memcpy(topaz_reader_command + *data_len, hdr->frame, hdr->data_len);
-        *data_len += hdr->data_len;
+        topaz_reader_command[*data_len] = hdr->frame[0];
+        *data_len += 1;
         last_timestamp = hdr->timestamp + hdr->duration;
         *tracepos += TRACELOG_HDR_LEN + hdr->data_len + TRACELOG_PARITY_LEN(hdr);
     }
@@ -559,6 +565,14 @@ static uint32_t extractChallenges(uint32_t tracepos, uint32_t traceLen, uint8_t 
     return tracepos;
 }
 
+// an `hf multisniff` trace: every frame ends with its last bits and MULTISNIFF_MOD_
+static bool gs_multisniff_trace = false;
+
+// the Mod column of a multisniff listing, as wide as its longest entry "V FSK lo"
+#define MULTISNIFF_MOD_COL_WIDTH 8
+// an empty Mod cell, nothing at all for other traces
+static char gs_ms_blank_cell[MULTISNIFF_MOD_COL_WIDTH + 4] = {0};
+
 static uint32_t printHexLine(uint32_t tracepos, uint32_t traceLen, uint8_t *trace, uint8_t protocol) {
     // sanity check
     if (is_last_record(tracepos, traceLen)) return traceLen;
@@ -577,6 +591,15 @@ static uint32_t printHexLine(uint32_t tracepos, uint32_t traceLen, uint8_t *trac
         return tracepos;
     }
 
+    uint16_t data_len = hdr->data_len;
+    if (gs_multisniff_trace) {
+        // only the ISO14443-A frames, without the bytes at their end
+        if (data_len <= MULTISNIFF_TRAILER_LEN || MULTISNIFF_TECH(hdr->frame[data_len - 1]) != MULTISNIFF_TECH_A) {
+            return tracepos;
+        }
+        data_len -= MULTISNIFF_TRAILER_LEN;
+    }
+
     uint32_t ret;
 
     switch (protocol) {
@@ -587,11 +610,11 @@ static uint32_t printHexLine(uint32_t tracepos, uint32_t traceLen, uint8_t *trac
              * we use format timestamp, newline, offset (0x000000), pseudo header, data
              * `text2pcap -t "%S." -l 264 -n <input-text-file> <output-pcapng-file>`
              */
-            int line_len = (hdr->data_len * 3) + 1;
+            int line_len = (data_len * 3) + 1;
             char line[line_len];
             char *ptr = line;
 
-            for (int i = 0; i < hdr->data_len ; i++) {
+            for (int i = 0; i < data_len ; i++) {
                 ptr += snprintf(ptr, line_len, "%02x ", hdr->frame[i]);
                 line_len -= 3;
                 if (line_len <= 0) {
@@ -603,7 +626,7 @@ static uint32_t printHexLine(uint32_t tracepos, uint32_t traceLen, uint8_t *trac
             char temp_str1[3] = {0};
             char temp_str2[3] = {0};
 
-            snprintf(data_len_str, sizeof(data_len_str), "%04x", hdr->data_len);
+            snprintf(data_len_str, sizeof(data_len_str), "%04x", data_len);
             memmove(temp_str1, data_len_str, 2);
             memmove(temp_str2, data_len_str + 2, 2);
 
@@ -657,6 +680,176 @@ static bool is_14a_timeslot_frame(const tracelog_hdr_t *hdr, uint8_t *frame, uin
     return (iso14443B_CRC_check(frame, data_len) == TRACE_CRC_OK);
 }
 
+// length of the marker record an `hf multisniff` trace starts with, 0 for any other trace
+static uint32_t multisniff_marker_len(const uint8_t *trace, uint32_t traceLen) {
+    if (traceLen < TRACELOG_HDR_LEN + 4 + 1) {
+        return 0;
+    }
+    const tracelog_hdr_t *hdr = (const tracelog_hdr_t *)trace;
+    if (hdr->data_len != 3 + MULTISNIFF_TRAILER_LEN || hdr->frame[0] != MULTISNIFF_MAGIC[0] ||
+            hdr->frame[1] != MULTISNIFF_MAGIC[1] || hdr->frame[2] != MULTISNIFF_VERSION ||
+            hdr->frame[hdr->data_len - 1] != MULTISNIFF_MOD_META) {
+        return 0;
+    }
+    return TRACELOG_HDR_LEN + hdr->data_len + TRACELOG_PARITY_LEN(hdr);
+}
+
+// the technologies a trace list type covers, as bits (1 << MULTISNIFF_TECH_)
+static uint8_t multisniff_techs(uint8_t protocol) {
+    switch (protocol) {
+        case ISO_14443A:
+        case TOPAZ:
+        case MFDES:
+        case PROTO_MIFARE:
+        case LTO:
+        case SEOS:
+        case PROTO_MFPLUS:
+        case PROTO_FMCOS20:
+            return (1 << MULTISNIFF_TECH_A);
+        case ISO_14443B:
+        case PROTO_CRYPTORF:
+        case PROTO_XEROX:
+        case PROTO_CALYPSO:
+            return (1 << MULTISNIFF_TECH_B);
+        case ISO_7816_4:
+            return (1 << MULTISNIFF_TECH_A) | (1 << MULTISNIFF_TECH_B);
+        case ISO_15693:
+        case ICLASS:
+            return (1 << MULTISNIFF_TECH_V);
+        case FELICA:
+            return (1 << MULTISNIFF_TECH_F);
+        case PROTO_MULTI:
+        case (uint8_t) -1:
+            return 0xFF;
+        default:
+            return 0;
+    }
+}
+
+// in a multisniff trace, the reader's last ISO14443-A frame started a Topaz command
+static bool gs_ms_topaz_exchange = false;
+// in a multisniff trace, a MIFARE Classic nr ar without the card's at: the
+// reader goes on encrypting, to its next REQA, WUPA or plain command
+static bool gs_ms_mf_no_at = false;
+
+// the protocol `trace list -t multi` annotates a frame as
+static uint8_t multisniff_protocol(uint8_t mod, uint8_t last_bits, bool response, uint8_t *frame, uint16_t len) {
+    switch (MULTISNIFF_TECH(mod)) {
+        case MULTISNIFF_TECH_A:
+            // ISO14443-A has no 7 bit frames but REQA and WUPA: another is a Topaz command code
+            if (response == false) {
+                gs_ms_topaz_exchange = (len == 1) && (last_bits == 7) && (topaz_reader_cmd_len(frame[0]) != 0);
+                if (mifare_awaiting_at()) {
+                    gs_ms_mf_no_at = true;
+                } else if (((len == 1) && (last_bits == 7)) || ((len > 2) && check_crc(CRC_14443_A, frame, len))) {
+                    gs_ms_mf_no_at = false;
+                }
+            }
+            if (gs_ms_topaz_exchange) {
+                return TOPAZ;
+            }
+            // after a MIFARE Classic AUTH: its steps and the encrypted session
+            return (mifare_auth_active() || gs_ms_mf_no_at) ? PROTO_MIFARE : ISO_14443A;
+        case MULTISNIFF_TECH_B:
+            return ISO_14443B;
+        case MULTISNIFF_TECH_V:
+            // without an ISO15693 CRC it is iCLASS
+            return (len >= 3 && iso15693_CRC_check(frame, len) == 1) ? ISO_15693 : ICLASS;
+        case MULTISNIFF_TECH_F:
+            return FELICA;
+        default:
+            return (uint8_t) -1;
+    }
+}
+
+static const char *multisniff_mod_str(uint8_t mod) {
+    // ISO14443-B: the rate in bits 3-2, a missing SOF / EOF in bits 1-0
+    if (MULTISNIFF_TECH(mod) == MULTISNIFF_TECH_B && (mod & 0x0C) != 0x0C) {
+        static const char *rates[] = { "B106", "B212", "B424" };
+        return rates[(mod >> 2) & 0x3];
+    }
+    switch (mod) {
+        case MULTISNIFF_MOD_A_106:
+            return "A106";
+        case MULTISNIFF_MOD_A_212:
+            return "A212";
+        case MULTISNIFF_MOD_A_424:
+            return "A424";
+        case MULTISNIFF_MOD_V_1OF4:
+            return "V 1/4";
+        case MULTISNIFF_MOD_V_1OF256:
+            return "V 1/256";
+        case MULTISNIFF_MOD_V_ASK_HIGH:
+            return "V ASK hi";
+        case MULTISNIFF_MOD_V_ASK_LOW:
+            return "V ASK lo";
+        case MULTISNIFF_MOD_V_FSK_HIGH:
+            return "V FSK hi";
+        case MULTISNIFF_MOD_V_FSK_LOW:
+            return "V FSK lo";
+        case MULTISNIFF_MOD_F_212:
+            return "F212";
+        case MULTISNIFF_MOD_F_424:
+            return "F424";
+        default:
+            return "??";
+    }
+}
+
+// the framing a frame lacks, noted after its bytes; "" for none
+static const char *multisniff_framing_str(uint8_t mod) {
+    if (MULTISNIFF_TECH(mod) != MULTISNIFF_TECH_B || (mod & 0x0C) == 0x0C) {
+        return "";
+    }
+    static const char *flags[] = { "", "(no SOF)", "(no EOF)", "(no SOF/EOF)" };
+    return flags[mod & 0x3];
+}
+
+static void print_frame_delay_row(int64_t fdt, bool use_us) {
+    // Carry the column rules through, so the row does not break the table.
+    //
+    // The width has to be corrected for the colour escapes, which take up
+    // bytes that %-*s counts but the terminal does not draw - the same
+    // adjustment the CRC column already makes below.
+    char fdt_txt[160] = {0};
+    int visible;
+    if (use_us) {
+        visible = snprintf(NULL, 0, " Frame Delay Time %.1f", (float)fdt / 13.56);
+        snprintf(fdt_txt, sizeof(fdt_txt), " Frame Delay Time " _CYAN_("%.1f"), (float)fdt / 13.56);
+    } else {
+        visible = snprintf(NULL, 0, " Frame Delay Time %" PRId64, fdt);
+        snprintf(fdt_txt, sizeof(fdt_txt), " Frame Delay Time " _CYAN_("%" PRId64), fdt);
+    }
+
+    int fdt_pad = 72 + (int)strlen(fdt_txt) - visible;
+    PrintAndLogEx(NORMAL, " %10s | %10s | %s |%-*s |%s %s| %s",
+                  "", "", "   ", fdt_pad, fdt_txt, gs_ms_blank_cell, "    ", "");
+}
+
+// the reader's field going on or off: a reader row, its end its start
+static void multisniff_print_field(const tracelog_hdr_t *hdr, const tracelog_hdr_t *first_hdr, bool use_us, uint32_t *prev_eot) {
+    if (prev_eot) {
+        if ((*prev_eot != 0) && (*prev_eot != hdr->timestamp)) {
+            print_frame_delay_row((int64_t)hdr->timestamp - *prev_eot, use_us);
+        }
+        *prev_eot = hdr->timestamp;
+    }
+
+    bool on = (hdr->data_len > 1) && hdr->frame[0];
+    int64_t t = (int64_t)hdr->timestamp - first_hdr->timestamp;
+    char mod[64] = {0};
+    snprintf(mod, sizeof(mod), " %s%*s |", on ? _GREEN_("ON") : _RED_("OFF"), MULTISNIFF_MOD_COL_WIDTH - (on ? 2 : 3), "");
+    const char *state = on ? "(ON)" : "(OFF)";
+    const char *exp = on ? "Field on" : "Field off";
+    if (use_us) {
+        PrintAndLogEx(NORMAL, _YELLOW_(" %10.1f") " | " _YELLOW_("%10.1f") " | " _YELLOW_("Rdr") " |" _YELLOW_("%-72s") " |%s %s| " _YELLOW_("%s"),
+                      (float)t / 13.56, (float)t / 13.56, state, mod, "    ", exp);
+    } else {
+        PrintAndLogEx(NORMAL, _YELLOW_(" %10" PRId64) " | " _YELLOW_("%10" PRId64) " | " _YELLOW_("Rdr") " |" _YELLOW_("%-72s") " |%s %s| " _YELLOW_("%s"),
+                      t, t, state, mod, "    ", exp);
+    }
+}
+
 static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *trace, uint8_t protocol, bool showWaitCycles, bool markCRCBytes, uint32_t *prev_eot, bool use_us,
                                const uint64_t *mfDicKeys, uint32_t mfDicKeysCount) {
     // sanity check
@@ -685,6 +878,33 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
         return traceLen;
     }
 
+    // multi sniff: a frame ends with the bits of its last byte and its modulation.
+    // The type listed keeps the frames of its technology; multi and raw keep all, labelled.
+    bool multi = gs_multisniff_trace && (data_len > MULTISNIFF_TRAILER_LEN);
+    char mod_cell[sizeof(gs_ms_blank_cell)];
+    memcpy(mod_cell, gs_ms_blank_cell, sizeof(mod_cell));
+    uint8_t mod = 0;
+    uint8_t multi_last_bits = 0;
+    // listed as `-t multi`, each frame as its technology
+    bool multi_list = false;
+    if (multi) {
+        mod = hdr->frame[data_len - 1];
+        multi_last_bits = hdr->frame[data_len - 2];
+        uint32_t next = tracepos + TRACELOG_HDR_LEN + data_len + TRACELOG_PARITY_LEN(hdr);
+        if (mod == MULTISNIFF_MOD_FIELD) {
+            multisniff_print_field(hdr, first_hdr, use_us, prev_eot);
+            return next;
+        }
+        if ((multisniff_techs(protocol) & (1 << MULTISNIFF_TECH(mod))) == 0) {
+            return next;
+        }
+        if (protocol == PROTO_MULTI) {
+            multi_list = true;
+            protocol = multisniff_protocol(mod, multi_last_bits, hdr->isResponse, hdr->frame, data_len - MULTISNIFF_TRAILER_LEN);
+        }
+        snprintf(mod_cell, sizeof(mod_cell), " %-*s |", MULTISNIFF_MOD_COL_WIDTH, multisniff_mod_str(mod));
+    }
+
     // adjust for different time scales
     if (protocol == ICLASS || protocol == ISO_15693) {
         duration *= 32;
@@ -698,11 +918,16 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
 
     tracepos += TRACELOG_HDR_LEN + data_len + TRACELOG_PARITY_LEN(hdr);
 
+    if (multi) {
+        data_len -= MULTISNIFF_TRAILER_LEN;
+    }
+
     bool topaz_merged = false;
     if (protocol == TOPAZ && !hdr->isResponse) {
         // topaz reader commands come in 1, 9 or 16 separate frames with 7 or 8 Bits each.
         // merge them:
-        if (merge_topaz_reader_frames(hdr->timestamp, &duration, &tracepos, traceLen, trace, frame, topaz_reader_command, &data_len)) {
+        if (merge_topaz_reader_frames(hdr->timestamp, &duration, &tracepos, traceLen, trace, frame, topaz_reader_command, &data_len,
+                                      multi ? MULTISNIFF_TRAILER_LEN : 0)) {
             frame = topaz_reader_command;
             topaz_merged = true;
         }
@@ -731,6 +956,10 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
 
     bool timeslot_frame = (protocol == ISO_14443A) && is_14a_timeslot_frame(hdr, frame, data_len);
 
+    // in a multi listing, a Crypto1 encrypted frame: its parity bits are encrypted, not wrong
+    bool mf_no_at = multi_list && (protocol == PROTO_MIFARE) && gs_ms_mf_no_at;
+    bool mf_encrypted = multi_list && (protocol == PROTO_MIFARE) && (mifare_frame_encrypted() || mf_no_at);
+
     //Check the CRC status
     trace_crc_status_t crcStatus = TRACE_CRC_NONE;
 
@@ -755,7 +984,7 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
                 break;
             case PROTO_MIFARE:
             case PROTO_MFPLUS:
-                crcStatus = mifare_CRC_check(hdr->isResponse, frame, data_len);
+                crcStatus = (mf_no_at) ? TRACE_CRC_NONE : mifare_CRC_check(hdr->isResponse, frame, data_len);
                 break;
             case ISO_14443A:
             case MFDES:
@@ -839,6 +1068,12 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
     //1 CRC-command, CRC ok
     //2 Not crc-command
 
+    // a 14a frame cut mid byte, an anticollision one, has no CRC; a Topaz
+    // command only starts with its 7 bit code
+    if (multi && (multi_last_bits > 0) && (topaz_merged == false)) {
+        crcStatus = TRACE_CRC_NONE;
+    }
+
     // Draw the data column
 #define TRACE_MAX_LINES      36
     // number of hex bytes to be printed per row  (16 data + 2 crc)
@@ -875,6 +1110,7 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
                 && protocol != LTO
                 && protocol != PROTO_CRYPTORF
                 && timeslot_frame == false
+                && mf_encrypted == false
                 && (hdr->isResponse || protocol == ISO_14443A || protocol == PROTO_MIFARE || protocol == PROTO_MFPLUS || protocol == SEOS)
                 && (oddparity8(frame[j]) != ((parityBits >> (7 - (j & 0x0007))) & 0x01))) {
 
@@ -922,6 +1158,11 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
             snprintf(line[j / 18] + ((j % 18) * 4), 120, "%02X  ", frame[j]);
         }
 
+    }
+
+    // a multisniff listing marks CRC bytes by colour only, its CRC column says the rest
+    if (multi && (g_session.supports_colors == false)) {
+        markCRCBytes = false;
     }
 
     // the rows above hold TRACE_MAX_HEX_BYTES * TRACE_MAX_HEX_BYTES bytes, a longer frame has its CRC past them
@@ -1014,7 +1255,16 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
         // approximated with 128 * (9 * data_len);
         uint16_t bitime = ISO14A_SHORT_FRAME_DURATION;
 
-        if (duration < bitime) {
+        if (multi) {
+            // the sniffer counted them
+            if ((multi_last_bits > 0) && (multi_last_bits < 8) && (data_len <= TRACE_MAX_HEX_BYTES * TRACE_MAX_HEX_BYTES)) {
+                char *cell = line[(data_len - 1) / TRACE_MAX_HEX_BYTES] + (((data_len - 1) % TRACE_MAX_HEX_BYTES) * 4);
+                cell[2] = '(';
+                cell[3] = multi_last_bits + 0x30;
+                cell[4] = ')';
+                cell[5] = '\0';
+            }
+        } else if (duration < bitime) {
 
             uint8_t m = 7;
             while (m > 0) {
@@ -1031,6 +1281,31 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
                 line[0][3] = m + 0x30;
                 line[0][4] = ')';
             }
+        }
+    }
+
+    // a multisniff frame's missing framing goes after its last byte, on a row
+    // of its own when that one is full
+    uint8_t ms_note_row = 0;
+    // the bytes it adds to the CRC's row
+    int ms_note_len = 0;
+    const char *ms_note = multi ? multisniff_framing_str(mod) : "";
+    if ((ms_note[0] != '\0') && (data_len <= TRACE_MAX_HEX_BYTES * (TRACE_MAX_HEX_BYTES - 1))) {
+        int l = (data_len - 1) / TRACE_MAX_HEX_BYTES;
+        size_t shown = ((((data_len - 1) % TRACE_MAX_HEX_BYTES) + 1) * 4) - 2;
+        // a "]" of an uncoloured CRC may follow it
+        if (shown + 2 + strlen(ms_note) > 72) {
+            l++;
+            ms_note_row = 1;
+        }
+        size_t n = strlen(line[l]);
+        int was = (int)n;
+        while ((n > 0) && (line[l][n - 1] == ' ')) {
+            n--;
+        }
+        snprintf(line[l] + n, sizeof(line[l]) - n, (n > 0) ? " %s" : "%s", ms_note);
+        if (ms_note_row == 0) {
+            ms_note_len = (int)strlen(line[l]) - was;
         }
     }
 
@@ -1060,6 +1335,10 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
             } else {
                 annotateIso14443a(explanation, sizeof(explanation), frame, data_len, hdr->isResponse);
             }
+            // `-t multi` lists a MIFARE Classic session from its AUTH on, the UID comes before
+            if (multi_list && (protocol == ISO_14443A)) {
+                mifare_trace_uid(frame, data_len, hdr->isResponse);
+            }
             break;
         case ISO_14443B:
             annotateIso14443b(explanation, sizeof(explanation), frame, data_len, hdr->isResponse);
@@ -1070,6 +1349,10 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
         case PROTO_MIFARE:
         case PROTO_MFPLUS:
             annotateMifare(explanation, sizeof(explanation), frame, data_len, parityBytes, TRACELOG_PARITY_LEN(hdr), hdr->isResponse);
+            // without the at there is no key to decrypt it with, its plaintext names no command
+            if (mf_no_at) {
+                explanation[0] = '\0';
+            }
             break;
         case PROTO_HITAG1:
             annotateHitag1(explanation, sizeof(explanation), frame, data_len, hdr->isResponse);
@@ -1158,7 +1441,9 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
     }
 
     int str_padder = 72;
-    int num_lines = MIN((data_len - 1) / TRACE_MAX_HEX_BYTES + 1, TRACE_MAX_HEX_BYTES);
+    int num_lines = MIN((data_len - 1) / TRACE_MAX_HEX_BYTES + 1 + ms_note_row, TRACE_MAX_HEX_BYTES);
+    // the row the CRC bytes end on, the coloured one
+    int crc_line = num_lines - 1 - ms_note_row;
 
     // Relative timing is shown as its own row, not as a pair of columns.
     //
@@ -1170,26 +1455,7 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
     if (prev_eot && (previous_end_of_transmission_timestamp != hdr->timestamp)) {
 
         // signed, a frame can start before the previous one ended or the timer restarted
-        int64_t fdt = (int64_t)hdr->timestamp - previous_end_of_transmission_timestamp;
-
-        // Carry the column rules through, so the row does not break the table.
-        //
-        // The width has to be corrected for the colour escapes, which take up
-        // bytes that %-*s counts but the terminal does not draw - the same
-        // adjustment the CRC column already makes below.
-        char fdt_txt[160] = {0};
-        int visible;
-        if (use_us) {
-            visible = snprintf(NULL, 0, " Frame Delay Time %.1f", (float)fdt / 13.56);
-            snprintf(fdt_txt, sizeof(fdt_txt), " Frame Delay Time " _CYAN_("%.1f"), (float)fdt / 13.56);
-        } else {
-            visible = snprintf(NULL, 0, " Frame Delay Time %" PRId64, fdt);
-            snprintf(fdt_txt, sizeof(fdt_txt), " Frame Delay Time " _CYAN_("%" PRId64), fdt);
-        }
-
-        int fdt_pad = str_padder + (int)strlen(fdt_txt) - visible;
-        PrintAndLogEx(NORMAL, " %10s | %10s | %s |%-*s | %s| %s",
-                      "", "", "   ", fdt_pad, fdt_txt, "    ", "");
+        print_frame_delay_row((int64_t)hdr->timestamp - previous_end_of_transmission_timestamp, use_us);
     }
 
     for (int j = 0; j < num_lines ; j++) {
@@ -1205,7 +1471,7 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
             int64_t time2 = (int64_t)end_of_transmission_timestamp - first_hdr->timestamp;
 
             // ansi codes addes extra chars that needs to be taken in consideration.
-            if (last_line && (memcmp(crc, "\x20\x20\x20\x20", 4) != 0) && g_session.supports_colors && markCRCBytes) {
+            if ((j == crc_line) && (memcmp(crc, "\x20\x20\x20\x20", 4) != 0) && g_session.supports_colors && markCRCBytes) {
                 str_padder = 85;
             }
             str_padder += sw_escapes[j];
@@ -1213,20 +1479,22 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
             if (hdr->isResponse) {
                 // tag row
                 if (use_us) {
-                    PrintAndLogEx(NORMAL, " %10.1f | %10.1f | Tag |%-*s | %s| %s",
+                    PrintAndLogEx(NORMAL, " %10.1f | %10.1f | Tag |%-*s |%s %s| %s",
                                   (float)time1 / 13.56,
                                   (float)time2 / 13.56,
                                   str_padder,
                                   line[j],
+                                  (last_line) ? mod_cell : gs_ms_blank_cell,
                                   (last_line) ? crc : "    ",
                                   (last_line) ? explanation : ""
                                  );
                 } else {
-                    PrintAndLogEx(NORMAL, " %10" PRId64 " | %10" PRId64 " | Tag |%-*s | %s| %s",
+                    PrintAndLogEx(NORMAL, " %10" PRId64 " | %10" PRId64 " | Tag |%-*s |%s %s| %s",
                                   time1,
                                   time2,
                                   str_padder,
                                   line[j],
+                                  (last_line) ? mod_cell : gs_ms_blank_cell,
                                   (last_line) ? crc : "    ",
                                   (last_line) ? explanation : ""
                                  );
@@ -1235,21 +1503,23 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
                 // reader row
                 if (use_us) {
                     PrintAndLogEx(NORMAL,
-                                  _YELLOW_(" %10.1f") " | " _YELLOW_("%10.1f") " | " _YELLOW_("Rdr") " |" _YELLOW_("%-*s")" | " _YELLOW_("%s") "| " _YELLOW_("%s"),
+                                  _YELLOW_(" %10.1f") " | " _YELLOW_("%10.1f") " | " _YELLOW_("Rdr") " |" _YELLOW_("%-*s") " |" _YELLOW_("%s") " " _YELLOW_("%s") "| " _YELLOW_("%s"),
                                   (float)time1 / 13.56,
                                   (float)time2 / 13.56,
                                   str_padder,
                                   line[j],
+                                  (last_line) ? mod_cell : gs_ms_blank_cell,
                                   (last_line) ? crc : "    ",
                                   (last_line) ? explanation : ""
                                  );
                 } else {
                     PrintAndLogEx(NORMAL,
-                                  _YELLOW_(" %10" PRId64) " | " _YELLOW_("%10" PRId64) " | " _YELLOW_("Rdr") " |" _YELLOW_("%-*s")" | " _YELLOW_("%s") "| " _YELLOW_("%s"),
+                                  _YELLOW_(" %10" PRId64) " | " _YELLOW_("%10" PRId64) " | " _YELLOW_("Rdr") " |" _YELLOW_("%-*s") " |" _YELLOW_("%s") " " _YELLOW_("%s") "| " _YELLOW_("%s"),
                                   time1,
                                   time2,
                                   str_padder,
                                   line[j],
+                                  (last_line) ? mod_cell : gs_ms_blank_cell,
                                   (last_line) ? crc : "    ",
                                   (last_line) ? explanation : ""
                                  );
@@ -1259,26 +1529,28 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
         } else {
 
 
-            if (last_line && (memcmp(crc, "\x20\x20\x20\x20", 4) != 0) && g_session.supports_colors && markCRCBytes) {
+            if ((j == crc_line) && (memcmp(crc, "\x20\x20\x20\x20", 4) != 0) && g_session.supports_colors && markCRCBytes) {
                 str_padder = 85;
                 // odd case of multiline,  and last single byte on empty row has been colorised...
-                if (strlen(line[j]) < 14) {
+                if (((int)strlen(line[j]) - ms_note_len) < 14) {
                     str_padder = 81;
                 }
             }
             str_padder += sw_escapes[j];
 
             if (hdr->isResponse) {
-                PrintAndLogEx(NORMAL, "            |            |     |%-*s | %s| %s",
+                PrintAndLogEx(NORMAL, "            |            |     |%-*s |%s %s| %s",
                               str_padder,
                               line[j],
+                              (last_line) ? mod_cell : gs_ms_blank_cell,
                               last_line ? crc : "    ",
                               last_line ? explanation : ""
                              );
             } else {
-                PrintAndLogEx(NORMAL, "            |            |     |" _YELLOW_("%-*s")" | " _YELLOW_("%s") "| " _YELLOW_("%s"),
+                PrintAndLogEx(NORMAL, "            |            |     |" _YELLOW_("%-*s") " |" _YELLOW_("%s") " " _YELLOW_("%s") "| " _YELLOW_("%s"),
                               str_padder,
                               line[j],
+                              (last_line) ? mod_cell : gs_ms_blank_cell,
                               last_line ? crc : "    ",
                               last_line ? explanation : ""
                              );
@@ -1306,15 +1578,17 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
                 int plen = MIN((mfDataLen - j), TRACE_MAX_HEX_BYTES);
 
                 if (hdr->isResponse) {
-                    PrintAndLogEx(NORMAL, "            |            |  *  |%-*s | %-4s| %s",
+                    PrintAndLogEx(NORMAL, "            |            |  *  |%-*s |%s %-4s| %s",
                                   str_padder,
                                   sprint_hex_inrow_spaces(mfData + j, plen, 2),
+                                  gs_ms_blank_cell,
                                   (crcc == 0 ? _RED_(" !! ") : (crcc == 1 ? _GREEN_(" ok ") : "    ")),
                                   explanation);
                 } else {
-                    PrintAndLogEx(NORMAL, "            |            |  *  |" _YELLOW_("%-*s")" | " _YELLOW_("%s") "| " _YELLOW_("%s"),
+                    PrintAndLogEx(NORMAL, "            |            |  *  |" _YELLOW_("%-*s") " |" _YELLOW_("%s") " " _YELLOW_("%s") "| " _YELLOW_("%s"),
                                   str_padder,
                                   sprint_hex_inrow_spaces(mfData + j, plen, 2),
+                                  gs_ms_blank_cell,
                                   (crcc == 0 ? _RED_(" !! ") : (crcc == 1 ? _GREEN_(" ok ") : "    ")),
                                   explanation);
                 }
@@ -1363,15 +1637,17 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
             for (int j = 0; j < num_lines ; j++) {
                 bool last = (j == num_lines - 1);
                 if (hdr->isResponse) {
-                    PrintAndLogEx(NORMAL, "            |            |  *  |%-*s | %s| %s",
+                    PrintAndLogEx(NORMAL, "            |            |  *  |%-*s |%s %s| %s",
                                   str_padder,
                                   line[j],
+                                  gs_ms_blank_cell,
                                   (last) ? plain_nbits : "    ",
                                   explanation);
                 } else {
-                    PrintAndLogEx(NORMAL, "            |            |  *  |" _YELLOW_("%-*s")" | " _YELLOW_("%s") "| " _YELLOW_("%s"),
+                    PrintAndLogEx(NORMAL, "            |            |  *  |" _YELLOW_("%-*s") " |" _YELLOW_("%s") " " _YELLOW_("%s") "| " _YELLOW_("%s"),
                                   str_padder,
                                   line[j],
+                                  gs_ms_blank_cell,
                                   (last) ? plain_nbits : "    ",
                                   explanation);
                 }
@@ -1412,12 +1688,12 @@ static uint32_t printTraceLine(uint32_t tracepos, uint32_t traceLen, uint8_t *tr
         int fdt_pad = 72 + (int)strlen(fdt_txt) - visible;
 
         if (use_us) {
-            PrintAndLogEx(NORMAL, " %10.1f | %10.1f | %s |%-*s | %s| %s",
+            PrintAndLogEx(NORMAL, " %10.1f | %10.1f | %s |%-*s |%s %s| %s",
                           (float)time1 / 13.56, (float)time2 / 13.56, "   ",
-                          fdt_pad, fdt_txt, "    ", "");
+                          fdt_pad, fdt_txt, gs_ms_blank_cell, "    ", "");
         } else {
-            PrintAndLogEx(NORMAL, " %10" PRId64 " | %10" PRId64 " | %s |%-*s | %s| %s",
-                          time1, time2, "   ", fdt_pad, fdt_txt, "    ", "");
+            PrintAndLogEx(NORMAL, " %10" PRId64 " | %10" PRId64 " | %s |%-*s |%s %s| %s",
+                          time1, time2, "   ", fdt_pad, fdt_txt, gs_ms_blank_cell, "    ", "");
         }
     }
 
@@ -1769,6 +2045,7 @@ int CmdTraceList(const char *Cmd) {
                   "trace list -t topaz    -> interpret as " _YELLOW_("Topaz") "\n"
                   "trace list -t mfp      -> interpret as " _YELLOW_("MIFARE Plus") "\n"
                   "trace list -t fmcos20  -> interpret as " _YELLOW_("FMCOS 2.0") "\n"
+                  "trace list -t multi    -> interpret as " _YELLOW_("`hf multisniff`") ", every frame as its own technology\n"
                   "\n"
                   "trace list -t mf -f mfc_default_keys.dic     -> use default dictionary file\n"
                   "trace list -t 14a --frame                    -> show frame delay times\n"
@@ -1847,6 +2124,7 @@ int CmdTraceList(const char *Cmd) {
     else if (strcmp(type, "topaz") == 0)    protocol = TOPAZ;
     else if (strcmp(type, "mfp") == 0)      protocol = PROTO_MFPLUS;
     else if (strcmp(type, "fmcos20") == 0)  protocol = PROTO_FMCOS20;
+    else if (strcmp(type, "multi") == 0)    protocol = PROTO_MULTI;
     else if (strcmp(type, "") == 0)         protocol = -1;
     else {
         PrintAndLogEx(FAILED, "Unknown protocol \"%s\"", type);
@@ -1882,14 +2160,37 @@ int CmdTraceList(const char *Cmd) {
 
     uint32_t tracepos = 0;
 
+    // an `hf multisniff` trace lists from the record after its marker
+    uint8_t *list_trace = gs_trace;
+    uint32_t list_len = gs_traceLen;
+    uint32_t marker_len = multisniff_marker_len(gs_trace, gs_traceLen);
+    gs_multisniff_trace = (marker_len > 0);
+    gs_ms_blank_cell[0] = '\0';
+    if (gs_multisniff_trace) {
+        snprintf(gs_ms_blank_cell, sizeof(gs_ms_blank_cell), " %-*s |", MULTISNIFF_MOD_COL_WIDTH, "");
+    }
+    if (gs_multisniff_trace) {
+        list_trace += marker_len;
+        list_len -= marker_len;
+        if (multisniff_techs(protocol) == 0) {
+            PrintAndLogEx(WARNING, "An `hf multisniff` trace holds no frames of this type");
+            return PM3_SUCCESS;
+        }
+        if (protocol != PROTO_MULTI && protocol != (uint8_t) -1) {
+            PrintAndLogEx(INFO, "`hf multisniff` trace, only the frames of this type. All of them: `" _YELLOW_("trace list -t multi") "`");
+        }
+    } else if (protocol == PROTO_MULTI) {
+        PrintAndLogEx(WARNING, "Not an `hf multisniff` trace");
+    }
+
     /*
     if (protocol == FELICA) {
         printFelica(gs_traceLen, gs_trace);
     } */
 
     if (show_hex) {
-        while (tracepos < gs_traceLen) {
-            tracepos = printHexLine(tracepos, gs_traceLen, gs_trace, protocol);
+        while (tracepos < list_len) {
+            tracepos = printHexLine(tracepos, list_len, list_trace, protocol);
         }
     } else {
 
@@ -1952,12 +2253,20 @@ int CmdTraceList(const char *Cmd) {
                 PrintAndLogEx(INFO, _YELLOW_("ISO18092 / FeliCa") " - all times are in carrier periods (1/13.56MHz)");
         }
 
+        if (protocol == PROTO_MULTI) {
+            if (use_us)
+                PrintAndLogEx(INFO, _YELLOW_("Multi sniff") " - all times are in microseconds");
+            else
+                PrintAndLogEx(INFO, _YELLOW_("Multi sniff") " - all times are in carrier periods (1/13.56MHz)");
+        }
+
 
         const uint64_t *dicKeys = NULL;
         uint32_t dicKeysCount = 0;
         bool load_dictionary = false;
 
-        if (protocol == PROTO_MIFARE || protocol == PROTO_MFPLUS) {
+        // a multisniff listing decrypts the MIFARE Classic sessions in it too
+        if (protocol == PROTO_MIFARE || protocol == PROTO_MFPLUS || protocol == PROTO_MULTI) {
 
             if (diclen > 0) {
 
@@ -2033,17 +2342,28 @@ int CmdTraceList(const char *Cmd) {
             col5 = "Bit";
         }
 
-        PrintAndLogEx(NORMAL, "      Start |        End | Src | Data (! denotes parity error)                                           | %s | Annotation", col5);
-        PrintAndLogEx(NORMAL, "------------+------------+-----+-------------------------------------------------------------------------+-----+--------------------");
+        // a multisniff trace has a Mod column before the CRC
+        char mod_head[sizeof(gs_ms_blank_cell)] = {0};
+        char mod_rule[sizeof(gs_ms_blank_cell)] = {0};
+        if (gs_multisniff_trace) {
+            snprintf(mod_head, sizeof(mod_head), " %-*s |", MULTISNIFF_MOD_COL_WIDTH, "Mod");
+            memset(mod_rule, '-', MULTISNIFF_MOD_COL_WIDTH + 2);
+            mod_rule[MULTISNIFF_MOD_COL_WIDTH + 2] = '+';
+        }
+
+        PrintAndLogEx(NORMAL, "      Start |        End | Src | Data (! denotes parity error)                                           |%s %s | Annotation", mod_head, col5);
+        PrintAndLogEx(NORMAL, "------------+------------+-----+-------------------------------------------------------------------------+%s-----+--------------------", mod_rule);
 
         // clean authentication data used with the mifare classic decrypt fct,
         // and the anticollision state of the ISO14443-A checks
         if (protocol == ISO_14443A || protocol == PROTO_MIFARE || protocol == PROTO_MFPLUS ||
                 protocol == MFDES || protocol == LTO || protocol == SEOS || protocol == TOPAZ ||
-                protocol == ISO_7816_4 || protocol == PROTO_FMCOS20) {
+                protocol == ISO_7816_4 || protocol == PROTO_FMCOS20 || protocol == PROTO_MULTI) {
             ClearAuthData();
         }
         gs_topaz_14a_exchange = false;
+        gs_ms_topaz_exchange = false;
+        gs_ms_mf_no_at = false;
 
         // reset hitag state  machine
         if (protocol == PROTO_HITAG1 || protocol == PROTO_HITAG2 || protocol == PROTO_HITAGS || protocol == PROTO_HITAGU) {
@@ -2056,8 +2376,8 @@ int CmdTraceList(const char *Cmd) {
             prev_EOT = &previous_EOT;
         }
 
-        while (tracepos < gs_traceLen) {
-            tracepos = printTraceLine(tracepos, gs_traceLen, gs_trace, protocol, show_wait_cycles, mark_crc, prev_EOT, use_us, dicKeys, dicKeysCount);
+        while (tracepos < list_len) {
+            tracepos = printTraceLine(tracepos, list_len, list_trace, protocol, show_wait_cycles, mark_crc, prev_EOT, use_us, dicKeys, dicKeysCount);
 
             if (kbd_enter_pressed()) {
                 PrintAndLogEx(INFO, "User interrupted detected. Aborting");

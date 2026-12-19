@@ -117,6 +117,14 @@ extern bool g_tearoff_enabled;
 #define RAMFUNC __attribute((long_call, section(".ramfunc"))) __attribute__((target("arm"))) __attribute__((noinline))
 #endif
 
+// PM5: first in the OS image, in the flash read without wait states (the first 128K with 512K of SRAM).
+// Faster than RAMFUNC there, where instructions and data share the bus.
+#ifdef PM5
+#define ZWFUNC __attribute((section(".text.zw")))
+#else
+#define ZWFUNC
+#endif
+
 #ifndef PM3_ROTR
 # define PM3_ROTR(x,n) (((uintmax_t)(x) >> (n)) | ((uintmax_t)(x) << ((sizeof(x) * 8) - (n))))
 #endif

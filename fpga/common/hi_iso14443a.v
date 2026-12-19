@@ -100,6 +100,12 @@ end
 reg deep_modulation;
 reg [2:0] deep_counter;
 reg [8:0] saw_deep_modulation;
+`ifdef PM5
+reg subcarrier_seen;
+reg card_run;                                           // this run follows a tag's subcarrier, see subcarrier_seen
+`else
+wire card_run = 1'b0;
+`endif
 
 always @(negedge adc_clk)
 begin
@@ -109,10 +115,17 @@ begin
     if(~(| adc_d[7:0]))                                 // if adc_d == 0 (U <= 0,94V)
 `endif
     begin
+`ifdef PM5
+        if(deep_counter == 3'd0)
+            card_run <= subcarrier_seen;
+`endif
         if(deep_counter == 3'd7)                        // adc_d == 0 for 8 adc_clk ticks -> deep_modulation (by reader)
         begin
-            deep_modulation <= 1'b1;
-            saw_deep_modulation <= 8'd0;
+            if(~card_run)
+            begin
+                deep_modulation <= 1'b1;
+                saw_deep_modulation <= 8'd0;
+            end
         end
         else
             deep_counter <= deep_counter + 1'b1;
@@ -152,6 +165,31 @@ wire [9:0] tmp2 = adc_d_times_2 + input_prev_1;
 
 // convert intermediate signals to signed and calculate the filter output
 wire signed [10:0] adc_d_filtered = {1'b0, tmp1} - {1'b0, tmp2};
+
+`ifdef PM5
+// A strongly coupled tag's subcarrier bursts end on the ADC's rail for up to 20 ticks, as long as a short reader pause.
+// A reader's pause follows no subcarrier, and its pauses are 128 ticks apart or more: a run within 48 ticks of two steep falls
+// (the subcarrier's, 16 apart) is the tag's.
+reg [5:0] since_fall;                                   // ticks since the last steep fall of adc_d
+reg [5:0] since_fall2;                                  // and since the one before
+reg falling;
+
+always @(negedge adc_clk)
+begin
+    falling <= (adc_d_filtered > 11'sd64);
+    if(adc_d_filtered > 11'sd64 && ~falling && since_fall >= 6'd8)
+    begin
+        since_fall2 <= since_fall;
+        since_fall <= 6'd0;
+    end
+    else
+    begin
+        if(~& since_fall) since_fall <= since_fall + 1'b1;
+        if(~& since_fall2) since_fall2 <= since_fall2 + 1'b1;
+    end
+    subcarrier_seen <= (since_fall2 < 6'd48);
+end
+`endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // internal FPGA timing. Maximum required period is 128 carrier clock cycles for a full 8 Bit transfer to ARM. (i.e. we need a

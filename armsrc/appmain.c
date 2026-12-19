@@ -72,6 +72,7 @@
 //#include "cryptorfsim.h"
 #include "epa.h"
 #include "hfsnoop.h"
+#include "hfmultisniff.h"
 #include "lfops.h"
 #include "nedap.h"
 #include "lfsampling.h"
@@ -3481,6 +3482,39 @@ static void PacketReceived(PacketCommandNG *packet) {
             hf_sniff_resp_t retval;
             retval.len = len;
             reply_ng(CMD_HF_SNIFF, res, (uint8_t *)&retval, sizeof(retval));
+            break;
+        }
+#endif
+
+#ifdef PM5
+        case CMD_HF_MULTISNIFF: {
+            const hf_multisniff_t *payload = (const hf_multisniff_t *)packet->data.asBytes;
+            bool given = (packet->length == sizeof(hf_multisniff_t));
+            if (given && payload->raw == MULTISNIFF_RAW_SLOTS) {
+                hf_multisniff_capture_t info;
+                int res = HfMultiSniffCapture(payload->trigger, payload->thr, &info);
+                reply_ng(CMD_HF_MULTISNIFF, res, (uint8_t *)&info, sizeof(info));
+                break;
+            }
+            if (given && payload->raw != MULTISNIFF_RAW_NONE) {
+                uint32_t len = 0;
+                int res = HfMultiSniffRaw(payload->raw, payload->trigger, payload->thr, &len);
+                reply_ng(CMD_HF_MULTISNIFF, res, (uint8_t *)&len, sizeof(len));
+                break;
+            }
+            int res = HfMultiSniff(given ? payload->thr : MULTISNIFF_THR_DEFAULT);
+            reply_ng(CMD_HF_MULTISNIFF, res, NULL, 0);
+            break;
+        }
+        case CMD_HF_MULTISNIFF_REPLAY: {
+            const hf_multisniff_replay_t *payload = (const hf_multisniff_replay_t *)packet->data.asBytes;
+            if (packet->length < sizeof(hf_multisniff_replay_t) ||
+                    packet->length != sizeof(hf_multisniff_replay_t) + payload->len) {
+                reply_ng(CMD_HF_MULTISNIFF_REPLAY, PM3_EINVARG, NULL, 0);
+                break;
+            }
+            int res = HfMultiSniffReplay(payload->flags, payload->first_slot, payload->data, payload->len);
+            reply_ng(CMD_HF_MULTISNIFF_REPLAY, res, NULL, 0);
             break;
         }
 #endif

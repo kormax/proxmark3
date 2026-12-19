@@ -31,6 +31,8 @@ SECTIONS
     } >osimage :text
 
     .text : {
+        /* ZWFUNC, in the PM5's zero wait flash */
+        *(.text.zw)
         *(.text)
         *(.text.*)
         *(.eh_frame)

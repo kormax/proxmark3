@@ -238,6 +238,39 @@ typedef struct {
 } PACKED hf_sniff_t;
 PM3_STATIC_ASSERT(sizeof(hf_sniff_t) == 10, hf_sniff_t);
 
+// For CMD_HF_MULTISNIFF: a trace, or a raw capture of the signal
+#define MULTISNIFF_RAW_NONE     0   // sniff into the trace
+#define MULTISNIFF_RAW_MEAN     1   // mean of each 8 samples
+#define MULTISNIFF_RAW_MINMAX   2   // minimum and maximum of each 16
+#define MULTISNIFF_RAW_READER   3   // reader latch, a bit each period, MSB first
+#define MULTISNIFF_RAW_SLOTS    4   // the FPGA's slot words, a capture to replay (multisniff_capture.h)
+#define MULTISNIFF_THR_DEFAULT  6   // reader latch step, in 8 ADC counts
+typedef struct {
+    uint8_t raw;        // MULTISNIFF_RAW_*
+    uint8_t trigger;    // raw capture starts when the reader field comes on
+    uint8_t thr;        // reader latch step, 0..15 in 8 ADC counts
+} PACKED hf_multisniff_t;
+PM3_STATIC_ASSERT(sizeof(hf_multisniff_t) == 3, hf_multisniff_t);
+
+// reply to a MULTISNIFF_RAW_SLOTS capture, the stream at the top of BigBuf
+typedef struct {
+    uint32_t len;           // stream bytes
+    uint32_t first_slot;
+    uint32_t slot_count;    // gaps included
+} PACKED hf_multisniff_capture_t;
+PM3_STATIC_ASSERT(sizeof(hf_multisniff_capture_t) == 12, hf_multisniff_capture_t);
+
+// For CMD_HF_MULTISNIFF_REPLAY: a capture's stream, in pieces of whole tokens
+#define MULTISNIFF_REPLAY_START 0x01
+#define MULTISNIFF_REPLAY_END   0x02
+#define MULTISNIFF_REPLAY_V1    0x04    // a version 1 capture, four words a slot
+typedef struct {
+    uint8_t flags;          // MULTISNIFF_REPLAY_*
+    uint32_t first_slot;    // with MULTISNIFF_REPLAY_START
+    uint16_t len;
+    uint8_t data[];
+} PACKED hf_multisniff_replay_t;
+
 // Reply of CMD_HF_SNIFF, number of samples taken
 typedef struct {
     uint32_t len;
@@ -1965,6 +1998,9 @@ typedef struct {
 
 #define CMD_HF_SNIFF 0x0800
 #define CMD_HF_PLOT 0x0801
+// PM5 only, 14a, 14b, 15 and FeliCa at once
+#define CMD_HF_MULTISNIFF 0x0804
+#define CMD_HF_MULTISNIFF_REPLAY 0x0805
 
 // Fpga plot download
 #define CMD_FPGAMEM_DOWNLOAD 0x0802

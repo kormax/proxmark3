@@ -98,6 +98,7 @@
 #define FPGA_MAJOR_MODE_HF_SNIFF                    (3<<6)
 #define FPGA_MAJOR_MODE_HF_ISO18092                 (4<<6)
 #define FPGA_MAJOR_MODE_HF_GET_TRACE                (5<<6)
+#define FPGA_MAJOR_MODE_HF_MULTISNIFF               (6<<6) // PM5 only
 #define FPGA_MAJOR_MODE_OFF                         (7<<6)
 
 // Options for LF_READER
@@ -159,6 +160,12 @@
 #define FPGA_HF_ISO18092_FLAG_424K                  ( 2 ) // 0010 should enable 414k mode (untested). No autodetect
 #define FPGA_HF_ISO18092_FLAG_READER                ( 4 ) // 0100 enables antenna power, to act as a reader instead of tag
 #define FPGA_HF_ISO18092_FLAG_PROBE                 ( 8 ) // 1000 signal probe: stream envelope peak-to-peak instead of demodulated bits
+
+// Options for the HF multi sniff mode, PM5 only
+#define FPGA_HF_MULTISNIFF_RAW_MEAN                 ( 1 ) // mean of each 8 samples
+#define FPGA_HF_MULTISNIFF_RAW_MINMAX               ( 2 ) // minimum and maximum of each 16
+#define FPGA_HF_MULTISNIFF_RAW_READER               ( 3 ) // reader latch, a bit each period
+#define FPGA_HF_MULTISNIFF_THR_SHIFT                2     // reader latch threshold, 4 bits, steps of 8
 
 // Options for adc mux.
 // The mux is no longer set directly through the GPIO PIN to solve the problem of high coupling with the platform.

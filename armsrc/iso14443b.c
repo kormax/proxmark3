@@ -38,6 +38,8 @@
 #include "rssi_apis.h"
 #include "iso14b.h"       // defines for ETU conversions
 #include "iclass.h"       // picopass buffer defines
+#include "hfmultisniff.h"
+#include "hfmultisniff_bpsk.h"
 
 /*
 * Current timing issues with ISO14443-b implementation
@@ -573,6 +575,9 @@ static struct {
     int      firstI;    // first half of the current bit
     int      firstQ;
     bool     saw_sof;
+    bool     saw_eof;
+    bool     weak;      // last sample between characters had no subcarrier
+    int      train_min; // samples of steady subcarrier before a phase flip counts
 } Demod;
 
 // Clear out the state of the "UART" that receives from the tag.
@@ -586,6 +591,9 @@ static void Demod14bReset(void) {
     Demod.sumI = 0;
     Demod.sumQ = 0;
     Demod.saw_sof = false;
+    Demod.saw_eof = false;
+    Demod.weak = false;
+    Demod.train_min = 10;
 }
 
 static void Demod14bInit(uint8_t *data, uint16_t max_len) {
@@ -1354,7 +1362,7 @@ static RAMFUNC int Handle14443bSamplesFromTag(int ci, int cq) {
                     Demod.sumQ += cq;
                 }
                 Demod.posCount += 1;
-            } else if (Demod.posCount < 10) {
+            } else if (Demod.posCount < Demod.train_min) {
                 // subcarrier lost
                 Demod.state = DEMOD_UNSYNCD;
             } else {
@@ -1371,11 +1379,18 @@ static RAMFUNC int Handle14443bSamplesFromTag(int ci, int cq) {
         }
         case DEMOD_AWAITING_START_BIT: {
             // CTS tag responses have no SOF/EOF; the frame ends when the tag
-            // stops load-modulating after the data bytes.
+            // stops load-modulating after the data bytes. A B' start bit's
+            // phase flip can null one sample, so it takes two in a row.
             if (Demod.saw_sof == false && Demod.len > 0 && AMPLITUDE(ci, cq) < SUBCARRIER_DETECT_THRESHOLD) {
-                LED_C_OFF();
-                return true;
+                if (Demod.weak) {
+                    LED_C_OFF();
+                    return true;
+                }
+                Demod.weak = true;
+                Demod.posCount++;
+                break;
             }
+            Demod.weak = false;
 
             Demod.posCount++;
             MAKE_SOFT_DECISION();
@@ -1460,6 +1475,7 @@ static RAMFUNC int Handle14443bSamplesFromTag(int ci, int cq) {
                             if (Demod.len > 0) {
                                 LED_C_OFF();
                                 // This is EOF (start, stop and all data bits == '0'
+                                Demod.saw_eof = true;
                                 return true;
                             } else {
                                 // Zeroes but no data acquired yet?
@@ -2894,6 +2910,144 @@ void SniffIso14443b(void) {
     Dbprintf("  Trace length..........." _YELLOW_("%d"), BigBuf_get_traceLen());
     DbpString("");
 }
+
+#ifdef PM5
+//-----------------------------------------------------------------------------
+// ISO14443B part of the multi protocol sniffer (hfmultisniff.c). The same
+// decoding as SniffIso14443b, fed one hi_reader SNIFF_IQ word at a time, and
+// BPSK decoders for 212 and 424 kbit/s.
+//-----------------------------------------------------------------------------
+static bool s_ms_expect_tag_answer;
+static bool s_ms_answered;      // further answers to this reader frame need their SOF
+static bool s_ms_first_sample;  // the first sample after the reader frame
+
+// tag answers at 212 and 424 kbit/s
+static ms_bpsk_t s_ms_212;
+static ms_bpsk_t s_ms_424;
+
+static void ms14b_bpsk_reset(void) {
+    MsBpskReset(&s_ms_212);
+    MsBpskReset(&s_ms_424);
+}
+
+void MultiSniff14bReset(void) {
+    Demod14bReset();
+    ms14b_bpsk_reset();
+    s_ms_expect_tag_answer = false;
+    s_ms_answered = false;
+    s_ms_first_sample = false;
+}
+
+// buffers come from BigBuf, false if it is out of room
+bool MultiSniff14bInit(void) {
+    uint8_t *tag_buf = BigBuf_calloc(MAX_FRAME_SIZE);
+    if (tag_buf == NULL) {
+        return false;
+    }
+    Demod14bInit(tag_buf, MAX_FRAME_SIZE);
+    MsBpskInit(&s_ms_212, false, 64);
+    MsBpskInit(&s_ms_424, false, 32);
+    MultiSniff14bReset();
+    return true;
+}
+
+// another technology's reader frame: drop what its modulation started, and
+// expect no answers until the next B reader frame
+void MultiSniff14bTagReset(void) {
+    Demod14bReset();
+    ms14b_bpsk_reset();
+    s_ms_expect_tag_answer = false;
+}
+
+// a reader frame just ended
+void MultiSniff14bReaderFrame(void) {
+    Demod14bReset();
+    ms14b_bpsk_reset();
+    s_ms_expect_tag_answer = true;
+    s_ms_answered = false;
+    s_ms_first_sample = true;
+}
+
+// inside a frame, past its SOF
+bool MultiSniff14bLocked(void) {
+    uint32_t start;
+    return (Demod.saw_sof && (Demod.state >= DEMOD_AWAITING_START_BIT)) ||
+           MsBpskLocked(&s_ms_212, &start) || MsBpskLocked(&s_ms_424, &start);
+}
+
+// SOF, 10 etu per byte and EOF, in ssp_clk ticks (32 per etu)
+#define MS14B_FRAME_TICKS(bytes, sof, eof) ((((bytes) * 10) + ((sof) ? 13 : 0) + ((eof) ? 10 : 0)) * 32)
+
+// one I/Q word for d, its frames as mod, ending at t in carrier periods
+static inline __attribute__((always_inline)) bool ms14b_bpsk_word(ms_bpsk_t *d, uint8_t mod, uint16_t iq, uint32_t t) {
+    if (MsBpskStep(d, (int8_t)(iq >> 8), (int8_t)(iq & 0xFF), t) == false) {
+        return true;
+    }
+    // inside the other rate's frame, begun earlier
+    ms_bpsk_t *other = (d == &s_ms_212) ? &s_ms_424 : &s_ms_212;
+    uint32_t start;
+    if (MsBpskLocked(other, &start) && start < d->start) {
+        return true;
+    }
+    bool ok = true;
+    if (MultiSniffAccept(mod, d->start)) {
+        ok = MultiSniffLog(mod, d->out, d->len, d->start, d->end, NULL, false);
+        s_ms_answered = true;
+    }
+    // the other decoders only made noise of it
+    Demod14bReset();
+    MsBpskReset(other);
+    return ok;
+}
+
+// One I/Q word over the slot and one over each half, I and Q in the top 7
+// bits of their bytes. t is when the slot ended, in ssp_clk ticks. Returns
+// false once the trace is full.
+bool ZWFUNC MultiSniff14bStep(uint16_t word, uint16_t half0, uint16_t half1, uint32_t t) {
+    int8_t ci = (int8_t)(word >> 8);
+    int8_t cq = (int8_t)(word & 0xFF);
+    bool ok = true;
+
+    // a tag only answers its own reader
+    if (s_ms_expect_tag_answer) {
+        // a subcarrier already on is a TR1 begun in the reader's EOF: its SOF can come at once
+        if (s_ms_first_sample) {
+            s_ms_first_sample = false;
+            if (AMPLITUDE((ci >> 1), (cq >> 1)) > (2 * SUBCARRIER_DETECT_THRESHOLD)) {
+                Demod.train_min = 4;
+            }
+        }
+        ok = ms14b_bpsk_word(&s_ms_212, MULTISNIFF_MOD_B_212, word, t * 4) && ok;
+        ok = ms14b_bpsk_word(&s_ms_424, MULTISNIFF_MOD_B_424, half0, (t * 4) - 32) && ok;
+        ok = ms14b_bpsk_word(&s_ms_424, MULTISNIFF_MOD_B_424, half1, t * 4) && ok;
+        bool done = Handle14443bSamplesFromTag((ci >> 1), (cq >> 1));
+        if (Demod.state != DEMOD_PHASE_REF_TRAINING) {
+            Demod.train_min = 10;
+        }
+        if (done) {
+            uint16_t len = MIN(Demod.len, Demod.max_len);
+            // B' answers come without SOF, ASK CTS ones without SOF and EOF
+            uint8_t mod = MULTISNIFF_MOD_B_106;
+            if (Demod.saw_sof == false) {
+                mod |= (MULTISNIFF_MOD_B_106_NO_SOF & 0x0F);
+            }
+            if (Demod.saw_eof == false) {
+                mod |= (MULTISNIFF_MOD_B_106_NO_EOF & 0x0F);
+            }
+            // ended by two weak samples: the tag stopped one sample (16 ticks) earlier
+            uint32_t eof_time = Demod.weak ? t - 16 : t;
+            uint32_t sof_time = eof_time - MS14B_FRAME_TICKS(len, Demod.saw_sof, Demod.saw_eof);
+            // a tag may repeat its answer, only with a SOF: without one it could be noise
+            if (len > 0 && (s_ms_answered == false || Demod.saw_sof) && MultiSniffAccept(mod, sof_time * 4)) {
+                ok = MultiSniffLog(mod, Demod.output, len, sof_time * 4, eof_time * 4, NULL, false) && ok;
+                s_ms_answered = true;
+            }
+            Demod14bReset();
+        }
+    }
+    return ok;
+}
+#endif
 
 static void iso14b_set_trigger(bool enable) {
     g_trigger = enable;

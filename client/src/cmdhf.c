@@ -70,6 +70,8 @@
 #include "cmddata.h"
 #include "graph.h"
 #include "fpga.h"
+#include "fileutils.h"      // saveFile
+#include "multisniff_capture.h" // slot captures
 
 static int CmdHelp(const char *Cmd);
 
@@ -659,6 +661,322 @@ int CmdHFSniff(const char *Cmd) {
     return PM3_SUCCESS;
 }
 
+static const CLIParserOption HFMultiSniffRawOpts[] = {
+    {MULTISNIFF_RAW_MEAN,   "mean"},
+    {MULTISNIFF_RAW_MINMAX, "minmax"},
+    {MULTISNIFF_RAW_READER, "reader"},
+    {MULTISNIFF_RAW_SLOTS,  "slots"},
+    {0,    NULL},
+};
+
+// a slot capture, from the top of BigBuf into a file
+static int hf_multisniff_capture(hf_multisniff_t *params, const char *filename) {
+    PacketResponseNG resp;
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_MULTISNIFF, (uint8_t *)params, sizeof(*params));
+    int res = WaitForSimulation(CMD_HF_MULTISNIFF, &resp);
+    if (res == PM3_ENODATA) {
+        PrintAndLogEx(WARNING, "No data from the FPGA, its image predates multi sniff. Try `" _YELLOW_("pm5 fpga upgrade") "`");
+        return res;
+    }
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+    if (resp.length != sizeof(hf_multisniff_capture_t)) {
+        PrintAndLogEx(WARNING, "Device firmware has no slot capture");
+        return PM3_ESOFT;
+    }
+    hf_multisniff_capture_t info;
+    memcpy(&info, resp.data.asBytes, sizeof(info));
+    if (info.len == 0 || info.len > g_pm3_capabilities.bigbuf_size) {
+        PrintAndLogEx(WARNING, "Invalid capture length");
+        return PM3_ESOFT;
+    }
+
+    uint8_t *data = calloc(sizeof(msc_header_t) + info.len, sizeof(uint8_t));
+    if (data == NULL) {
+        return PM3_EMALLOC;
+    }
+    msc_header_t *hdr = (msc_header_t *)data;
+    memcpy(hdr->magic, MSC_MAGIC, sizeof(hdr->magic));
+    hdr->version = MSC_VERSION;
+    hdr->thr = params->thr;
+    hdr->first_slot = info.first_slot;
+    hdr->slot_count = info.slot_count;
+    hdr->len = info.len;
+    if (GetFromDevice(BIG_BUF, data + sizeof(msc_header_t), info.len, g_pm3_capabilities.bigbuf_size - info.len,
+                      NULL, 0, NULL, 10000, true) == false) {
+        PrintAndLogEx(WARNING, "failed to download the capture");
+        free(data);
+        return PM3_ETIMEOUT;
+    }
+
+    res = saveFile(filename, ".msc", data, sizeof(msc_header_t) + info.len);
+    free(data);
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+    PrintAndLogEx(SUCCESS, "%u slots, %.1f ms, in %u bytes (%.1fx)", info.slot_count, info.slot_count * 64 / 13560.0,
+                  info.len, (info.slot_count * 8.0) / info.len);
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf multisniff --replay %s") "` to decode it", filename);
+    return PM3_SUCCESS;
+}
+
+// a slot capture through the device's decoders, into the trace
+static int hf_multisniff_replay(const char *filename) {
+    uint8_t *data = NULL;
+    size_t datalen = 0;
+    if (loadFile_safe(filename, ".msc", (void **)&data, &datalen) != PM3_SUCCESS) {
+        return PM3_EFILE;
+    }
+    msc_header_t hdr;
+    if (datalen < sizeof(hdr)) {
+        PrintAndLogEx(WARNING, "Not a slot capture");
+        free(data);
+        return PM3_EFILE;
+    }
+    memcpy(&hdr, data, sizeof(hdr));
+    if (memcmp(hdr.magic, MSC_MAGIC, sizeof(hdr.magic)) != 0 ||
+            (hdr.version != MSC_VERSION && hdr.version != MSC_VERSION_1) ||
+            hdr.len != datalen - sizeof(hdr)) {
+        PrintAndLogEx(WARNING, "Not a slot capture of version %u or %u", MSC_VERSION_1, MSC_VERSION);
+        free(data);
+        return PM3_EFILE;
+    }
+
+    const uint8_t *stream = data + sizeof(hdr);
+    uint16_t max = g_conn.max_cmd_data_size - sizeof(hf_multisniff_replay_t);
+    hf_multisniff_replay_t *payload = calloc(1, sizeof(hf_multisniff_replay_t) + max);
+    if (payload == NULL) {
+        free(data);
+        return PM3_EMALLOC;
+    }
+
+    PrintAndLogEx(INFO, "Replaying %u slots, %.1f ms", hdr.slot_count, hdr.slot_count * 64 / 13560.0);
+    int res = PM3_SUCCESS;
+    uint32_t pos = 0;
+    bool first = true;
+    clearCommandBuffer();
+    do {
+        // whole tokens only
+        uint16_t n = 0;
+        while (pos + n < hdr.len) {
+            uint32_t t = MscTokenLen(stream + pos + n, hdr.len - pos - n, hdr.version);
+            if (t == 0) {
+                res = PM3_EFILE;
+                break;
+            }
+            if (n + t > max) {
+                break;
+            }
+            n += t;
+        }
+        if (res != PM3_SUCCESS) {
+            PrintAndLogEx(WARNING, "Capture broken at byte %u", pos + n);
+            break;
+        }
+
+        payload->flags = (first ? MULTISNIFF_REPLAY_START : 0) | ((pos + n >= hdr.len) ? MULTISNIFF_REPLAY_END : 0) |
+                         ((hdr.version == MSC_VERSION_1) ? MULTISNIFF_REPLAY_V1 : 0);
+        payload->first_slot = hdr.first_slot;
+        payload->len = n;
+        memcpy(payload->data, stream + pos, n);
+        SendCommandNG(CMD_HF_MULTISNIFF_REPLAY, (uint8_t *)payload, sizeof(hf_multisniff_replay_t) + n);
+
+        PacketResponseNG resp;
+        if (WaitForResponseTimeout(CMD_HF_MULTISNIFF_REPLAY, &resp, 5000) == false) {
+            PrintAndLogEx(WARNING, "timeout while waiting for reply");
+            res = PM3_ETIMEOUT;
+            break;
+        }
+        res = resp.status;
+        pos += n;
+        first = false;
+    } while (res == PM3_SUCCESS && pos < hdr.len);
+
+    free(payload);
+    free(data);
+
+    if (res == PM3_EOVFLOW) {
+        PrintAndLogEx(WARNING, "Trace full, the rest of the capture is not decoded");
+    } else if (res != PM3_SUCCESS) {
+        PrintAndLogEx(WARNING, "Replay failed (%d)", res);
+        return res;
+    }
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf multi list") "` to view the decoded trace");
+    return PM3_SUCCESS;
+}
+
+// raw capture from the top of BigBuf, into a file and, if bytes, the graph buffer
+static int hf_multisniff_raw(hf_multisniff_t *params, const char *filename) {
+    PacketResponseNG resp;
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_MULTISNIFF, (uint8_t *)params, sizeof(*params));
+    int res = WaitForSimulation(CMD_HF_MULTISNIFF, &resp);
+    if (res == PM3_ENODATA) {
+        PrintAndLogEx(WARNING, "No data from the FPGA, its image predates raw capture. Try `" _YELLOW_("pm5 fpga upgrade") "`");
+        return res;
+    }
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+
+    uint32_t len = (resp.length == sizeof(uint32_t)) ? resp.data.asDwords[0] : 0;
+    if (len == 0 || len > g_pm3_capabilities.bigbuf_size) {
+        PrintAndLogEx(WARNING, "Invalid raw capture length");
+        return PM3_ESOFT;
+    }
+
+    uint8_t *samples = calloc(len, sizeof(uint8_t));
+    if (samples == NULL) {
+        return PM3_EMALLOC;
+    }
+    if (GetFromDevice(BIG_BUF, samples, len, g_pm3_capabilities.bigbuf_size - len, NULL, 0, NULL, 10000, true) == false) {
+        PrintAndLogEx(WARNING, "failed to download samples to client");
+        free(samples);
+        return PM3_ETIMEOUT;
+    }
+
+    if (filename[0] != '\0') {
+        saveFile(filename, ".bin", samples, len);
+    }
+
+    if (params->raw == MULTISNIFF_RAW_READER) {
+        free(samples);
+        PrintAndLogEx(SUCCESS, "%u carrier periods of reader latch", len * 8);
+        return PM3_SUCCESS;
+    }
+
+    res = getSamplesFromBufEx(samples, len, 8, false);
+    free(samples);
+    if (res != PM3_SUCCESS) {
+        return res;
+    }
+
+    PrintAndLogEx(SUCCESS, "%u samples, %u carrier periods each", len,
+                  (params->raw == MULTISNIFF_RAW_MEAN) ? 8 : 16);
+    PrintAndLogEx(HINT, "Hint: Use `" _YELLOW_("data plot") "` to view, `" _YELLOW_("data save") "` to save");
+    return PM3_SUCCESS;
+}
+
+static int CmdHFMultiSniff(const char *Cmd) {
+    CLIParserContext *ctx;
+    CLIParserInit(&ctx, "hf multisniff",
+                  "Sniff ISO14443-A, ISO14443-B, ISO15693 and FeliCa at once, into one trace (PM5 only).\n"
+                  "Reader frames: ISO14443-A/B at 106, 212 and 424 kbit/s, ISO15693, FeliCa at 212 and 424.\n"
+                  "Answers: ISO14443-A/B at 106, ISO15693 (one or two subcarriers), FeliCa at 212, and at 424\n"
+                  "for a card close by.\n"
+                  "--thr sets how far the field must step within 16 carrier periods to count as modulated,\n"
+                  "in 8 ADC counts. Lower it for a weak reader or card, raise it if noise breaks frames up.\n"
+                  "Use `hf multi list` to view collected data.\n"
+                  "With --raw, capture the signal instead, to measure it: into the graph buffer the mean\n"
+                  "of each 8 carrier periods or the minimum and maximum of each 16, or into a file only\n"
+                  "the reader latch, one bit a carrier period.\n"
+                  "--raw slots saves what the decoders take, packed, until the device's memory is full;\n"
+                  "--replay runs such a capture through the device's decoders into the trace.",
+                  "hf multisniff\n"
+                  "hf multisniff --raw mean --trigger            -> raw means, from the reader field coming on\n"
+                  "hf multisniff --raw reader --thr 6 -f latch   -> reader latch at 48 ADC counts, into latch.bin\n"
+                  "hf multisniff --raw slots --trigger -f poll   -> decoder input from the field coming on, into poll.msc\n"
+                  "hf multisniff --replay poll                   -> decode poll.msc as if sniffed"
+                 );
+    void *argtable[] = {
+        arg_param_begin,
+        arg_str0(NULL, "raw", "[mean|minmax|reader|slots]", "raw capture instead of a trace"),
+        arg_lit0(NULL, "trigger", "raw capture starts when the reader field comes on"),
+        arg_u64_0(NULL, "thr", "<0-15>", "modulation threshold, steps of 8 ADC counts (def 6)"),
+        arg_str0("f", "file", "<fn>", "save the raw capture to this file"),
+        arg_str0(NULL, "replay", "<fn>", "decode a slot capture instead of sniffing"),
+        arg_param_end
+    };
+    CLIExecWithReturn(ctx, Cmd, argtable, true);
+
+    int raw = 0;
+    if (arg_get_str_len(ctx, 1) && CLIGetOptionList(arg_get_str(ctx, 1), HFMultiSniffRawOpts, &raw)) {
+        CLIParserFree(ctx);
+        return PM3_EINVARG;
+    }
+    bool trigger = arg_get_lit(ctx, 2);
+    uint32_t thr = arg_get_u32_def(ctx, 3, MULTISNIFF_THR_DEFAULT);
+    int fnlen = 0;
+    char filename[FILE_PATH_SIZE] = {0};
+    CLIParamStrToBuf(arg_get_str(ctx, 4), (uint8_t *)filename, FILE_PATH_SIZE, &fnlen);
+    int replaylen = 0;
+    char replay[FILE_PATH_SIZE] = {0};
+    CLIParamStrToBuf(arg_get_str(ctx, 5), (uint8_t *)replay, FILE_PATH_SIZE, &replaylen);
+    CLIParserFree(ctx);
+
+    if (replaylen) {
+        if (raw || trigger || fnlen) {
+            PrintAndLogEx(WARNING, "--replay takes no other option");
+            return PM3_EINVARG;
+        }
+        return hf_multisniff_replay(replay);
+    }
+    if (raw == MULTISNIFF_RAW_SLOTS && fnlen == 0) {
+        PrintAndLogEx(WARNING, "--raw slots needs --file");
+        return PM3_EINVARG;
+    }
+
+    if ((trigger || fnlen) && raw == 0) {
+        PrintAndLogEx(WARNING, "--trigger and --file need --raw");
+        return PM3_EINVARG;
+    }
+    if (thr > 15) {
+        PrintAndLogEx(WARNING, "--thr must be 0 to 15");
+        return PM3_EINVARG;
+    }
+
+    PrintAndLogEx(INFO, "Press " _GREEN_("pm3 button") " or " _GREEN_("<Enter>") " to abort sniffing");
+
+    hf_multisniff_t params = { .raw = raw, .trigger = trigger, .thr = thr };
+    if (raw == MULTISNIFF_RAW_SLOTS) {
+        return hf_multisniff_capture(&params, filename);
+    }
+    if (raw) {
+        return hf_multisniff_raw(&params, filename);
+    }
+
+    PacketResponseNG resp;
+    clearCommandBuffer();
+    SendCommandNG(CMD_HF_MULTISNIFF, (uint8_t *)&params, sizeof(params));
+    int res = WaitForSimulation(CMD_HF_MULTISNIFF, &resp);
+    if (res == PM3_ENODATA) {
+        PrintAndLogEx(WARNING, "No data from the FPGA, its image predates multi sniff. Try `" _YELLOW_("pm5 fpga upgrade") "`");
+        return res;
+    }
+    if (res != PM3_SUCCESS && res != PM3_EOPABORTED) {
+        PrintAndLogEx(WARNING, "Multi sniff failed (%d)", res);
+        return res;
+    }
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("hf multi list") "` to view captured tracelog");
+    PrintAndLogEx(HINT, "Hint: Try `" _YELLOW_("trace save -h") "` to save tracelog for later analysing");
+    return PM3_SUCCESS;
+}
+
+static int CmdHFMultiList(const char *Cmd) {
+    return CmdTraceListAlias(Cmd, "hf multi", "multi -c");
+}
+
+static int CmdHFMultiHelp(const char *Cmd);
+
+static command_t CommandTableMulti[] = {
+    {"help",        CmdHFMultiHelp,   AlwaysAvailable, "This help"},
+    {"list",        CmdHFMultiList,   AlwaysAvailable, "List multi sniff history"},
+    {NULL, NULL, NULL, NULL}
+};
+
+static int CmdHFMultiHelp(const char *Cmd) {
+    (void)Cmd; // Cmd is not used so far
+    CmdsHelp(CommandTableMulti);
+    return PM3_SUCCESS;
+}
+
+static int CmdHFMulti(const char *Cmd) {
+    clearCommandBuffer();
+    return CmdsParse(CommandTableMulti, Cmd);
+}
+
 int handle_hf_plot(bool show_plot) {
 
     uint8_t buf[FPGA_TRACE_SIZE] = {0};
@@ -740,6 +1058,7 @@ static command_t CommandTable[] = {
     {"mfp",         CmdHFMFP,         AlwaysAvailable, "{ MIFARE Plus RFIDs...                }"},
     {"mfu",         CmdHFMFUltra,     AlwaysAvailable, "{ MIFARE Ultralight RFIDs...          }"},
     {"mfdes",       CmdHFMFDes,       AlwaysAvailable, "{ MIFARE Desfire RFIDs...             }"},
+    {"multi",       CmdHFMulti,       AlwaysAvailable, "{ Multi sniff traces...               }"},
     {"ntag424",     CmdHF_ntag424,    AlwaysAvailable, "{ NXP NTAG 4242 DNA RFIDs...          }"},
     {"saflok",      CmdHFSaflok,      AlwaysAvailable, "{ Saflok MFC RFIDs...                 }"},
     {"seos",        CmdHFSeos,        AlwaysAvailable, "{ SEOS RFIDs...                       }"},
@@ -758,6 +1077,7 @@ static command_t CommandTable[] = {
     {"tune",        CmdHFTune,        IfPm3Present,    "Continuously measure HF antenna tuning"},
     {"search",      CmdHFSearch,      AlwaysAvailable, "Search for known HF tags"},
     {"sniff",       CmdHFSniff,       IfPm3Hfsniff,    "Generic HF Sniff"},
+    {"multisniff",  CmdHFMultiSniff,  IfPm5,           "Sniff 14a, 14b, 15 and FeliCa at once"},
     {NULL, NULL, NULL, NULL}
 };
 

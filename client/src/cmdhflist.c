@@ -147,6 +147,35 @@ uint8_t seos_CRC_check(bool isResponse, uint8_t *d, uint16_t n) {
 }
 
 
+// a MIFARE Classic authentication, or the session it opened, is going on
+bool mifare_auth_active(void) {
+    return (MifareAuthState != masNone) && (MifareAuthState != masError);
+}
+
+// a MIFARE Classic authentication waits for the card's at
+bool mifare_awaiting_at(void) {
+    return (MifareAuthState == masAt);
+}
+
+// the next frame is Crypto1 encrypted, its parity bits too
+bool mifare_frame_encrypted(void) {
+    switch (MifareAuthState) {
+        case masNt:
+            // a nested authentication's nonce
+            return (AuthData.first_auth == false);
+        case masNrAr:
+        case masAt:
+        case masAuthComplete:
+        case masFirstData:
+        case masData:
+            return true;
+        case masNone:
+        case masError:
+            break;
+    }
+    return false;
+}
+
 uint8_t mifare_CRC_check(bool isResponse, uint8_t *data, uint16_t len) {
     switch (MifareAuthState) {
         case masNone:
@@ -3367,6 +3396,34 @@ void annotateLTO(char *exp, size_t size, uint8_t *cmd, uint16_t cmdsize) {
     }
 }
 
+// the UID an anticollision answer or a SELECT carries
+static bool mifare_uid_frame(const uint8_t *cmd, uint16_t cmdsize, bool isResponse, uint32_t *uid) {
+    if (isResponse && cmdsize == 5) {
+        *uid = bytes_to_num(&cmd[0], 4);
+        return true;
+    }
+    if (cmdsize == 9 && cmd[1] == 0x70 && (cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT ||
+                                           cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT_2 || cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT_3)) {
+        *uid = bytes_to_num(&cmd[2], 4);
+        return true;
+    }
+    return false;
+}
+
+// a MIFARE Classic session to come, its UID from a frame listed as ISO14443-A;
+// unlike ClearAuthData() the ISO14443-A annotation keeps its state
+void mifare_trace_uid(const uint8_t *cmd, uint16_t cmdsize, bool isResponse) {
+    uint32_t uid = 0;
+    if (mifare_auth_active() || mifare_uid_frame(cmd, cmdsize, isResponse, &uid) == false) {
+        return;
+    }
+    AuthData.uid = uid;
+    AuthData.nt = 0;
+    AuthData.first_auth = true;
+    AuthData.ks2 = 0;
+    AuthData.ks3 = 0;
+}
+
 void annotateMifare(char *exp, size_t size, uint8_t *cmd, uint16_t cmdsize,
                     const uint8_t *parity, uint16_t paritysize, bool isResponse) {
     if (!isResponse && cmdsize == 1) {
@@ -3381,23 +3438,10 @@ void annotateMifare(char *exp, size_t size, uint8_t *cmd, uint16_t cmdsize,
     }
 
     // get UID
-    if (MifareAuthState == masNone) {
-        if (isResponse && cmdsize == 5) {
-            ClearAuthData();
-            AuthData.uid = bytes_to_num(&cmd[0], 4);
-        }
-        if (cmdsize == 9 && cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT && cmd[1] == 0x70) {
-            ClearAuthData();
-            AuthData.uid = bytes_to_num(&cmd[2], 4);
-        }
-        if (cmdsize == 9 && cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT_2 && cmd[1] == 0x70) {
-            ClearAuthData();
-            AuthData.uid = bytes_to_num(&cmd[2], 4);
-        }
-        if (cmdsize == 9 && cmd[0] == ISO14443A_CMD_ANTICOLL_OR_SELECT_3 && cmd[1] == 0x70) {
-            ClearAuthData();
-            AuthData.uid = bytes_to_num(&cmd[2], 4);
-        }
+    uint32_t uid = 0;
+    if ((MifareAuthState == masNone) && mifare_uid_frame(cmd, cmdsize, isResponse, &uid)) {
+        ClearAuthData();
+        AuthData.uid = uid;
     }
 
     switch (MifareAuthState) {

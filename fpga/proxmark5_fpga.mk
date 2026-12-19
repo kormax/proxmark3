@@ -38,6 +38,8 @@ PM5_DEFINES   ?= PM5 WITH_TIMODE WITH_HF_15 WITH_FELICA_PROBE
 # file untouched for the next regeneration from the IDE. See the script for
 # what it drops. PM5_FREQ is the fallback for the unconstrained case.
 PM5_TIMING    = $(if $(PM5_SDC),--sdc $(PM5_NAME).sdc,--freq $(PM5_FREQ))
+# the default placement density (0.9) can't legalise the HF image near 75% LUT
+PM5_PNR_OPTS  ?= --placer-heap-beta 0.8
 PM5_SDC_CLEAN = $(OC_ENV) $(OC_PYTHON) $(COMMON_DIR)/gowin_sdc_clean.py
 
 PM5_NAME = fpga_pm5
@@ -125,6 +127,7 @@ $(PM5_OUT)/$(PM5_NAME)_pnr.json: $(PM5_OUT)/$(PM5_NAME).json $(PM5_CST) $(if $(P
 		--vopt family=$(PM5_FAMILY) \
 		--vopt cst=../$(PM5_CST) \
 		$(PM5_TIMING) \
+		$(PM5_PNR_OPTS) \
 		--json $(PM5_NAME).json \
 		--write $(PM5_NAME)_pnr.json
 

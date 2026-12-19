@@ -500,6 +500,18 @@ while true; do
       if ! CheckExecute "trace list ht2 long frames"   "$CLIENTBIN -c 'trace load -f traces/hf_visa_apple_normal.trace; trace list -1 -t ht2;'" "131146992 [|] +131147472 [|] Rdr [|] 07 +[|] +8 [|]"; then break; fi
       if ! CheckExecute "trace list iclass check success" "$CLIENTBIN -c 'trace load -f traces/hf_iclass_sniff.trace; trace list -1 -t iclass;'" "Tag [|]50  47  EF  4A +[|] +[|] CHECK SUCCESS"; then break; fi
       if ! CheckExecute "trace list 14a timeslot read" "$CLIENTBIN -c 'trace load -f traces/hf_14a_ictel_info.trace; trace list -1 -t 14a;'" "Rdr [|]20  38  00  95  BD +[|] B ok[|] READ BLOCK\(7\) CID 0"; then break; fi
+      if ! CheckExecute "trace list multi 14a bits"    "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; trace list -1 -t multi;'" "Rdr [|]52\(7\) +[|] A106 +[|] +[|] WUPA"; then break; fi
+      if ! CheckExecute "trace list multi felica"      "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; trace list -1 -t multi;'" "B2  4D  06  00  FF  FF  00  03  39  42 +[|] F212 +[|]  ok [|] POLLING"; then break; fi
+      if ! CheckExecute "trace list multi field"       "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; trace list -1 -t multi;'" "0 [|] +0 [|] Rdr [|]\(ON\) +[|] ON +[|] +[|] Field on"; then break; fi
+      if ! CheckExecute "trace list multi as 14b"      "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; trace list -1 -t 14b;'" "05  00  08  39  73 +[|] B106 +[|]  ok [|] 1 slot WUPB"; then break; fi
+      if ! CheckExecute "trace list multi as 15"       "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; trace list -1 -t 15;'" "26  01  00  F6  0A +[|] V 1/4 +[|]  ok [|] INVENTORY"; then break; fi
+      if ! CheckExecute "trace list multi tag answer"  "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_felica_answers.trace; trace list -1 -t multi;'" "43  00  88  B4  12  DC +[|] F212 +[|]  ok [|] POLLING RES"; then break; fi
+      if ! CheckExecute "trace list multi as felica"   "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_felica_answers.trace; trace list -1 -t felica;'" "Tag [|]B2  4D  14  01"; then break; fi
+      if ! CheckExecute "hf multi list"                "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; hf multi list -1;'" "Rdr [|]52\(7\) +[|] A106 +[|] +[|] WUPA"; then break; fi
+      if ! CheckExecute "hf multi list crc unbracketed" "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_reader_polls.trace; hf multi list -1;'" "05  00  08  39  73 +[|] B106 +[|]  ok [|] 1 slot WUPB"; then break; fi
+      if ! CheckExecute "hf multi list mifare key"      "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_mifare.trace; hf multi list -1;'" "key A0A1A2A3A4A5 prng WEAK"; then break; fi
+      if ! CheckExecute "hf multi list mifare parity"   "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_mifare.trace; hf multi list -1;'" "Rdr [|]B2  FA  F9  72 +[|] A106 +[|]"; then break; fi
+      if ! CheckExecute "hf multi list mifare no at"    "$CLIENTBIN -c 'trace load -f traces/hf_multisniff_mifare.trace; hf multi list -1;'" "Tag [|]9B  0D  14  A4  5F  FA  29  48  C1  0E  8A  45  5B  5A  72  19  D6  28 +[|] A106 +[|] +[|]"; then break; fi
       if ! CheckExecute "smart pps help"            "$CLIENTBIN -c 'smart pps -h'" "select protocol T=1"; then break; fi
       if ! CheckExecute "smart raw help t1"         "$CLIENTBIN -c 'smart raw -h'" "use protocol T=1"; then break; fi
       if ! CheckExecute "nfc decode test oob"             "$CLIENTBIN -c 'nfc decode -d DA2010016170706C69636174696F6E2F766E642E626C7565746F6F74682E65702E6F6F62301000649201B96DFB0709466C65782032'" "Flex 2"; then break; fi

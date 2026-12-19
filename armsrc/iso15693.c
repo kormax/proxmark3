@@ -76,6 +76,7 @@
 #include "rssi_apis.h"
 #include "BigBuf.h"
 #include "crc16.h"
+#include "hfmultisniff.h"
 
 // Delays in SSP_CLK ticks.
 // SSP_CLK runs at 13,56MHz / 32 = 423.75kHz when simulating a tag
@@ -1992,6 +1993,146 @@ void RAMFUNC SniffIso15693(uint8_t jam_search_len, uint8_t *jam_search_string, b
     }
     Dbprintf("Trace length........... " _YELLOW_("%d"), BigBuf_get_traceLen());
 }
+
+#ifdef PM5
+//-----------------------------------------------------------------------------
+// ISO15693 part of the multi protocol sniffer (hfmultisniff.c). The same
+// decoding as SniffIso15693, fed one hi_reader SNIFF_AMPLITUDE word at a time.
+//-----------------------------------------------------------------------------
+static DecodeTag_t s_ms_dtag;
+// iCLASS tags answer at the high rate on one subcarrier, whatever the request's
+// flags would say; this one always listens for that
+static DecodeTag_t s_ms_dtag_hi;
+static DecodeTagFSK_t s_ms_dtagfsk;
+static bool s_ms_expect_tag_answer;
+static bool s_ms_expect_fsk_answer;
+static bool s_ms_expect_fast_answer;
+static uint16_t s_ms_prev;
+
+static void multisniff_15_tag_reset(void) {
+    DecodeTagReset(&s_ms_dtag);
+    DecodeTagReset(&s_ms_dtag_hi);
+    DecodeTagFSKReset(&s_ms_dtagfsk);
+}
+
+void MultiSniff15Reset(void) {
+    multisniff_15_tag_reset();
+    s_ms_expect_tag_answer = false;
+    s_ms_expect_fsk_answer = false;
+    s_ms_expect_fast_answer = true;
+    s_ms_prev = 0;
+}
+
+// buffers come from BigBuf, false if it is out of room
+bool MultiSniff15Init(void) {
+    uint8_t *tag_buf = BigBuf_calloc(ISO15693_MAX_RESPONSE_LENGTH);
+    uint8_t *hi_buf = BigBuf_calloc(ISO15693_MAX_RESPONSE_LENGTH);
+    uint8_t *fsk_buf = BigBuf_calloc(ISO15693_MAX_RESPONSE_LENGTH);
+    if (tag_buf == NULL || hi_buf == NULL || fsk_buf == NULL) {
+        return false;
+    }
+    DecodeTagInit(&s_ms_dtag, tag_buf, ISO15693_MAX_RESPONSE_LENGTH);
+    DecodeTagInit(&s_ms_dtag_hi, hi_buf, ISO15693_MAX_RESPONSE_LENGTH);
+    DecodeTagFSKInit(&s_ms_dtagfsk, fsk_buf, ISO15693_MAX_RESPONSE_LENGTH);
+    MultiSniff15Reset();
+    return true;
+}
+
+// a reader frame just ended, flags is its first byte
+void MultiSniff15ReaderFrame(uint8_t flags) {
+    multisniff_15_tag_reset();
+    s_ms_expect_fsk_answer = flags & ISO15_REQ_SUBCARRIER_TWO;
+    s_ms_expect_fast_answer = flags & ISO15_REQ_DATARATE_HIGH;
+    s_ms_expect_tag_answer = true;
+}
+
+// another technology's reader frame: drop what its modulation started
+void MultiSniff15TagReset(void) {
+    multisniff_15_tag_reset();
+}
+
+// inside a frame, past its SOF
+bool MultiSniff15Locked(void) {
+    return (s_ms_dtag.state >= STATE_TAG_RECEIVING_DATA) ||
+           (s_ms_dtag_hi.state >= STATE_TAG_RECEIVING_DATA) ||
+           (s_ms_dtagfsk.state >= STATE_FSK_RECEIVING_DATA_484);
+}
+
+// an ASK answer, times in ssp_clk ticks
+static bool multisniff_15_ask_answer(uint8_t mod, DecodeTag_t *dt, uint32_t t) {
+    uint32_t eof_time = t - DELAY_TAG_TO_ARM_SNIFF;
+    if (dt->lastBit == SOF_PART2) {
+        eof_time -= (8 * 16); // needed 8 additional samples to confirm single SOF
+    }
+    uint16_t len = MIN(dt->len, dt->max_len);
+    uint32_t sof_time = eof_time
+                        - len * 1024
+                        - 512
+                        - (dt->lastBit != SOF_PART2 ? 512 : 0);
+    if (len == 0 || MultiSniffAccept(mod, sof_time * 4) == false) {
+        return true;
+    }
+    // times * 4: ssp_clk to carrier periods
+    return MultiSniffLog(mod, dt->output, len, sof_time * 4, eof_time * 4, NULL, false);
+}
+
+// One amplitude word with its FSK. t is when the word ended, in ssp_clk
+// ticks. Returns false once the trace is full.
+bool ZWFUNC MultiSniff15Step(uint16_t sniffdata, uint32_t t) {
+    bool ok = true;
+    uint16_t sniffdata_prev = s_ms_prev;
+    s_ms_prev = sniffdata;
+
+    // no answer expected yet
+    if (s_ms_expect_tag_answer) {
+        bool done = false;
+
+        if (s_ms_expect_fsk_answer) {
+            // tolerate a single 00
+            uint16_t fsk = sniffdata;
+            if (FREQ_IS_0((fsk >> 2) & 0x3)) {
+                fsk = sniffdata_prev;
+            }
+
+            if (Handle15693FSKSamplesFromTag((fsk >> 2) & 0x3, &s_ms_dtagfsk, s_ms_expect_fast_answer)) {
+                uint32_t eof_time = t - DELAY_TAG_TO_ARM_SNIFF;
+                if (s_ms_dtagfsk.lastBit == SOF) {
+                    eof_time -= (8 * 16);
+                }
+                uint16_t len = MIN(s_ms_dtagfsk.len, s_ms_dtagfsk.max_len);
+                uint32_t sof_time = eof_time
+                                    - len * 1016
+                                    - 512
+                                    - (s_ms_dtagfsk.lastBit != SOF ? 512 : 0);
+                uint8_t mod = s_ms_expect_fast_answer ? MULTISNIFF_MOD_V_FSK_HIGH : MULTISNIFF_MOD_V_FSK_LOW;
+                if (len > 0 && MultiSniffAccept(mod, sof_time * 4)) {
+                    ok = MultiSniffLog(mod, s_ms_dtagfsk.output, len, sof_time * 4, eof_time * 4, NULL, false) && ok;
+                }
+                done = true;
+            }
+        } else {
+            if (Handle15693SamplesFromTag((sniffdata >> 4) << 2, &s_ms_dtag, s_ms_expect_fast_answer)) {
+                ok = multisniff_15_ask_answer(s_ms_expect_fast_answer ? MULTISNIFF_MOD_V_ASK_HIGH : MULTISNIFF_MOD_V_ASK_LOW,
+                                              &s_ms_dtag, t) && ok;
+                done = true;
+            }
+        }
+
+        if ((done == false) && (s_ms_expect_fsk_answer || (s_ms_expect_fast_answer == false))) {
+            if (Handle15693SamplesFromTag((sniffdata >> 4) << 2, &s_ms_dtag_hi, true)) {
+                ok = multisniff_15_ask_answer(MULTISNIFF_MOD_V_ASK_HIGH, &s_ms_dtag_hi, t) && ok;
+                done = true;
+            }
+        }
+
+        if (done) {
+            multisniff_15_tag_reset();
+            s_ms_expect_tag_answer = false;
+        }
+    }
+    return ok;
+}
+#endif
 
 // Initialize Proxmark3 as ISO15693 reader
 void Iso15693InitReader(void) {

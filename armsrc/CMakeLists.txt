@@ -367,6 +367,10 @@ if (PM5)
     list(APPEND THUMBSRC buzzer.c) # generic mainboard buzzer (QC self-test + BWM low-batt)
     list(APPEND THUMBSRC ../common/rtttl.c) # rtttl parser
     list(APPEND THUMBSRC pm5_power.c) # low-power idle (core clock scaling + WFI)
+    list(APPEND THUMBSRC hfmultisniff.c) # sniffing 14a, 14b, 15 and FeliCa at once
+    list(APPEND THUMBSRC hfmultisniff_reader.c) # its one decoder for every protocol's reader side
+    list(APPEND THUMBSRC hfmultisniff_bpsk.c) # its A and B card answers at 212 kbit/s
+    list(APPEND THUMBSRC ../common/multisniff_capture.c) # its slot captures
     list(APPEND THUMBSRC at32_unit_test.c) # TODO DXL: AT32单元测试代码
 endif ()
 

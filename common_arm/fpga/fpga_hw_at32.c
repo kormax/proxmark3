@@ -303,7 +303,7 @@ void FpgaSendCommand(uint16_t cmd, uint16_t v) {
             s_ssc_wait_loops = 0;
         } else {
             uint16_t major = v & FPGA_MAJOR_MODE_MASK;
-            if (major == FPGA_MAJOR_MODE_HF_READER) {
+            if (major == FPGA_MAJOR_MODE_HF_READER || major == FPGA_MAJOR_MODE_HF_MULTISNIFF) {
                 s_ssc_wait_loops = SSC_FRAME_WAIT_READER;
             } else if (major == FPGA_MAJOR_MODE_HF_ISO18092) {
                 s_ssc_wait_loops = SSC_FRAME_WAIT_ISO18092;

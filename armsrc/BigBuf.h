@@ -78,6 +78,7 @@ void BigBuf_free_keep_EM(void);
 void BigBuf_print_status(void);
 uint32_t BigBuf_get_traceLen(void);
 void clear_trace(void);
+void close_trace(void);
 void set_tracing(bool enable);
 bool set_tracing_blocked(bool blocked); // Returns the previous block state.
 void set_tracelen(uint32_t value);

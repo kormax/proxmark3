@@ -48,6 +48,14 @@ void read_14b_st_block(uint8_t blocknr);
 int read_14b_srx_block(uint8_t blocknr, uint8_t *block);
 int iso14443b_select_srx_card(iso14b_card_select_t *card);
 void SniffIso14443b(void);
+#ifdef PM5
+bool MultiSniff14bInit(void);
+void MultiSniff14bReset(void);
+void MultiSniff14bTagReset(void);
+bool MultiSniff14bLocked(void);
+void MultiSniff14bReaderFrame(void);
+bool ZWFUNC MultiSniff14bStep(uint16_t word, uint16_t half0, uint16_t half1, uint32_t t);
+#endif
 void SendRawCommand14443B(iso14b_raw_cmd_t *p);
 void ST25TB_TearOff(const uint8_t *data);
 void CodeAndTransmit14443bAsReader(const uint8_t *cmd, int len, uint32_t *start_time, uint32_t *eof_time, bool framing);

@@ -173,6 +173,13 @@ else
     SRC_PM5_POWER =
 endif
 
+# PM5 sniffing 14a, 14b, 15 and FeliCa at once
+ifeq ($(PLATFORM),PM5)
+    SRC_HFMULTISNIFF = hfmultisniff.c hfmultisniff_reader.c hfmultisniff_bpsk.c multisniff_capture.c
+else
+    SRC_HFMULTISNIFF =
+endif
+
 # PM5 iCS Decoder, a device driver of the CEP USB host
 ifneq (,$(findstring WITH_ICSD,$(APP_CFLAGS)))
     SRC_PM5_USB_HOST_CDC = pm5_usb_host_cdc.c
@@ -251,6 +258,7 @@ THUMBSRC = start.c \
     $(SRC_BWM_CHARGER) \
     $(SRC_BUZZER) \
     $(SRC_PM5_POWER) \
+    $(SRC_HFMULTISNIFF) \
     $(SRC_PM5_USB_HOST_CDC) \
     $(SRC_RGB_INDICATOR) \
     $(SRC_HITAG) \

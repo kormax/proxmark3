@@ -69,6 +69,13 @@ module fpga_top (
         .clkin(ck_1356meg) //input clkin
     );
 
+    // twice the carrier, in step with it: the multi sniff link
+    wire ck_2712meg;
+    Gowin_rPLL_2x ck_2712meg_pll(
+        .clkout(ck_2712meg),
+        .clkin(ck_1356meg)
+    );
+
     wire [11:0] pwm_duty_lf;   // PWM duty from the LF module
     wire [11:0] pwm_duty_hf;   // PWM duty from the HF module
 
@@ -154,6 +161,7 @@ module fpga_top (
 
     fpga_hf uut_hf (
         .ck_1356meg(ck_1356meg),
+        .ck_2712meg(ck_2712meg),
 
         .spck(spi_sck),
         .ncs(spi_ncs),

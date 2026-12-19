@@ -1033,6 +1033,7 @@ SRCS += bitstream.c \
         lfdemod.c \
         lfnedap.c \
         lfnexwatch.c \
+        multisniff_capture.c \
         printcipher.c \
         rtttl.c \
         util_posix.c

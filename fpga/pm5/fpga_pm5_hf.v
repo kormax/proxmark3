@@ -24,6 +24,7 @@
 
 module fpga_hf(
     input ck_1356meg,
+    input ck_2712meg,   // twice the carrier, in step with it
     input spck,
     //input pck0,
     input ncs,
@@ -124,14 +125,19 @@ wire mux3_pwr_lo, mux3_pwr_hi, mux3_pwr_oe1, mux3_pwr_oe2, mux3_pwr_oe3, mux3_pw
 wire mux4_ssp_din, mux4_ssp_frame, mux4_ssp_clk, mux4_adc_clk;
 wire mux4_pwr_lo, mux4_pwr_hi, mux4_pwr_oe1, mux4_pwr_oe2, mux4_pwr_oe3, mux4_pwr_oe4, mux4_debug;
 wire mux5_ssp_din, mux5_ssp_frame, mux5_ssp_clk;
+wire mux6_ssp_din, mux6_ssp_frame, mux6_ssp_clk, mux6_adc_clk;
+wire mux6_pwr_lo, mux6_pwr_hi, mux6_pwr_oe1, mux6_pwr_oe2, mux6_pwr_oe3, mux6_pwr_oe4;
 wire pwr_oe3;  // no pin on the PM5
+
+// multi sniff borrows the 14a, reader and FeliCa instances, set to sniff
+wire multisniff = (major_mode == `FPGA_MAJOR_MODE_HF_MULTISNIFF);
 
 //   HF reader
 hi_reader hr(
     .ck_1356meg (ck_1356meg),
     .adc_d      (adc_d),
-    .subcarrier_frequency (conf_word[5:4]),
-    .minor_mode (conf_word[3:0]),
+    .subcarrier_frequency (multisniff ? 2'd`FPGA_HF_READER_2SUBCARRIERS_424_484_KHZ : conf_word[5:4]),
+    .minor_mode (multisniff ? 4'd`FPGA_HF_READER_MODE_SNIFF_AMPLITUDE : conf_word[3:0]),
     .ssp_dout   (ssp_dout),
 
     .ssp_din    (mux0_ssp_din),
@@ -171,7 +177,7 @@ hi_simulate hs(
 hi_iso14443a hisn(
     .ck_1356meg (ck_1356meg),
     .adc_d      (adc_d),
-    .mod_type   (conf_word[3:0]),
+    .mod_type   (multisniff ? 4'd`FPGA_HF_ISO14443A_SNIFFER : conf_word[3:0]),
     .ssp_dout   (ssp_dout),
 
     .ssp_din    (mux2_ssp_din),
@@ -210,7 +216,7 @@ hi_sniffer he(
 hi_flite hfl(
     .ck_1356meg  (ck_1356meg),
     .adc_d       (adc_d),
-    .mod_type    (conf_word[3:0]),
+    .mod_type    (multisniff ? 4'd`FPGA_HF_ISO18092_FLAG_NOMOD : conf_word[3:0]),
     .ssp_dout    (ssp_dout),
 
     .ssp_din     (mux4_ssp_din),
@@ -238,6 +244,35 @@ hi_get_trace gt(
     .ssp_clk      (mux5_ssp_clk)
 );
 
+//   HF multi protocol sniff
+hi_multisniff hm(
+    .ck_1356meg  (ck_1356meg),
+    .ck_2712meg  (ck_2712meg),
+    .adc_d       (adc_d),
+    .raw         (conf_word[1:0]),
+    .thr         (conf_word[5:2]),
+    .a_din       (mux2_ssp_din),
+    .a_frame     (mux2_ssp_frame),
+    .a_clk       (mux2_ssp_clk),
+    .v_din       (mux0_ssp_din),
+    .v_frame     (mux0_ssp_frame),
+    .v_clk       (mux0_ssp_clk),
+    .f_din       (mux4_ssp_din),
+    .f_frame     (mux4_ssp_frame),
+    .f_clk       (mux4_ssp_clk),
+
+    .ssp_din     (mux6_ssp_din),
+    .ssp_frame   (mux6_ssp_frame),
+    .ssp_clk     (mux6_ssp_clk),
+    .adc_clk     (mux6_adc_clk),
+    .pwr_lo      (mux6_pwr_lo),
+    .pwr_hi      (mux6_pwr_hi),
+    .pwr_oe1     (mux6_pwr_oe1),
+    .pwr_oe2     (mux6_pwr_oe2),
+    .pwr_oe3     (mux6_pwr_oe3),
+    .pwr_oe4     (mux6_pwr_oe4)
+);
+
 // These assignments must agree with the defines in fpgaloader.h
 
 // Major modes High Frequency
@@ -247,7 +282,7 @@ hi_get_trace gt(
 //   mux3 = HF sniff
 //   mux4 = HF ISO18092 FeliCa
 //   mux5 = HF get trace
-//   mux6 = unused
+//   mux6 = HF multi protocol sniff
 //   mux7 = FPGA_MAJOR_MODE_OFF
 
 mux8 mux_ssp_clk (
@@ -259,7 +294,7 @@ mux8 mux_ssp_clk (
     .x3     (mux3_ssp_clk   ),
     .x4     (mux4_ssp_clk   ),
     .x5     (mux5_ssp_clk   ),
-    .x6     (1'b0           ),
+    .x6     (mux6_ssp_clk   ),
     .x7     (1'b0           )
 );
 
@@ -272,7 +307,7 @@ mux8 mux_ssp_din (
     .x3     (mux3_ssp_din   ),
     .x4     (mux4_ssp_din   ),
     .x5     (mux5_ssp_din   ),
-    .x6     (1'b0           ),
+    .x6     (mux6_ssp_din   ),
     .x7     (1'b0           )
 );
 
@@ -285,7 +320,7 @@ mux8 mux_ssp_frame (
     .x3     (mux3_ssp_frame ),
     .x4     (mux4_ssp_frame ),
     .x5     (mux5_ssp_frame ),
-    .x6     (1'b0           ),
+    .x6     (mux6_ssp_frame ),
     .x7     (1'b0           )
 );
 
@@ -298,7 +333,7 @@ mux8 mux_pwr_oe1 (
     .x3     (mux3_pwr_oe1   ),
     .x4     (mux4_pwr_oe1   ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_oe1   ),
     .x7     (1'b0           )
 );
 
@@ -311,7 +346,7 @@ mux8 mux_pwr_oe2 (
     .x3     (mux3_pwr_oe2   ),
     .x4     (mux4_pwr_oe2   ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_oe2   ),
     .x7     (1'b0           )
 );
 
@@ -324,7 +359,7 @@ mux8 mux_pwr_oe3 (
     .x3     (mux3_pwr_oe3   ),
     .x4     (mux4_pwr_oe3   ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_oe3   ),
     .x7     (1'b0           )
 );
 
@@ -337,7 +372,7 @@ mux8 mux_pwr_oe4 (
     .x3     (mux3_pwr_oe4   ),
     .x4     (mux4_pwr_oe4   ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_oe4   ),
     .x7     (1'b0           )
 );
 
@@ -350,7 +385,7 @@ mux8 mux_pwr_lo (
     .x3     (mux3_pwr_lo    ),
     .x4     (mux4_pwr_lo    ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_lo    ),
     .x7     (1'b0           )
 );
 
@@ -363,7 +398,7 @@ mux8 mux_pwr_hi (
     .x3     (mux3_pwr_hi    ),
     .x4     (mux4_pwr_hi    ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_pwr_hi    ),
     .x7     (1'b0           )
 );
 
@@ -376,7 +411,7 @@ mux8 mux_adc_clk (
     .x3     (mux3_adc_clk   ),
     .x4     (mux4_adc_clk   ),
     .x5     (1'b0           ),
-    .x6     (1'b0           ),
+    .x6     (mux6_adc_clk   ),
     .x7     (1'b0           )
 );
 

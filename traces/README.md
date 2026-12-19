@@ -115,6 +115,9 @@
 |hf_14b_cryptorf_select.trace             |Sniff of libnfc select / anticollision ofa cryptoRF tag|
 |hf_14b_xerox_info.trace                  |Execution of `hf xerox info` against a tag|
 |hf_15_reader.trace                       |Execution of `hf 15 reader` against a card|
+|hf_multisniff_felica_answers.trace       |PM5 `hf multisniff` of a reader polling a FeliCa Lite-S, with its answers|
+|hf_multisniff_mifare.trace               |`hf_mf_hid_sio_sim.trace` as a multisniff trace, its last AUTH without the card's at|
+|hf_multisniff_reader_polls.trace         |PM5 `hf multisniff` of a reader polling 14a, 14b, iCLASS, 15693 and FeliCa, no card|
 |hf_mfp_mad_sl3.trace                     |`hf mfp mad`|
 |hf_mfp_read_sc0_sl3.trace                |`hf mfp rdsc --sn 0 -k ...`|
 |hf_visa_apple_ecp.trace                  |Sniff of VISA Apple ECP transaction|
